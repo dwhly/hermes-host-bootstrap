@@ -613,6 +613,11 @@ def build_execution_plan(plan: VerifiedPlan, idle: IdleSnapshot | None) -> list[
                 PlanStep("acquire_convergence_lease", {"ttl_s": LEASE_TTL_S, "lock": f"{RUN_BASE}/chief/convergence/{plan.raw['node_id']}.lock"}, True),
                 PlanStep("reevaluate_idle_inside_lease", {"abort_reason": "accepted_work_after_idle_check"}, False),
                 PlanStep("fetch", {"artifact": plan.artifact, "target_ref": target, "destination": "fixed_repo_path"}, True),
+                *([PlanStep("release_dependencies", {"manifest": "release/requires.json",
+                    "executes_in": "fetch_before_checkout",
+                    "missing": "legacy_behavior", "checks": ["chief_spec_pin", "node_service_env"],
+                    "rollback": "node_and_chief_spec_and_service_env"}, True)]
+                  if plan.artifact == "hermes-node" else []),
                 PlanStep("emit_fetched", {"event": "hermes.fleet.convergence.fetched"}, True),
                 PlanStep("install", {"command": "uv pip install --python .venv/bin/python -q -e ../chief-spec/sdk/python -e ."}, True),
                 PlanStep("restart", {"units": list(plan.restart_units)}, True),
@@ -938,6 +943,7 @@ class HostOps:
         self.state = state
         self.transport = transport
         self.dry_run = dry_run
+        self.node_release = None
 
     def journal_before(self, action: str, detail: dict[str, Any]) -> None:
         if self.dry_run:
@@ -951,6 +957,7 @@ class HostOps:
 
     def fetch(self, plan: VerifiedPlan) -> None:
         guard_mutation()
+        self.node_release = None
         if plan.artifact in RESTART_REQUIRED:
             validate_git_ref(str(plan.raw["target_ref"]))
         self.journal_before("fetch", {"artifact": plan.artifact, "target_ref": plan.raw["target_ref"]})
@@ -974,7 +981,21 @@ class HostOps:
                                      path, env=env, capture_output=True, text=True)
             if resolve is not None and getattr(resolve, "returncode", 0) != 0:
                 raise ConvergerError(f"target_ref_not_resolvable:{target_ref}")
+            previous = None
+            if plan.artifact == "hermes-node":
+                result = self.run_artifact([git, "rev-parse", "--verify", "HEAD"], path,
+                                           env=env, capture_output=True, text=True, check=False)
+                previous = result.stdout.strip() if result is not None and not result.returncode else None
+                from .release_deps import NodeRelease
+                self.node_release = NodeRelease(self, previous)
+                self.node_release.prepare(target_ref)
+                if not self.node_release.active:
+                    self.node_release = None
+            if self.node_release:
+                self.node_release.node_changed = True
             self.run_artifact([git, "checkout", "--detach", target_ref], path, env=env, check=True)
+            if self.node_release:
+                self.node_release.apply()
 
     def _chief_code_root(self) -> str:
         # Where the chief git working copies live. Step 0 supplies h-do1's
@@ -1039,6 +1060,8 @@ class HostOps:
         guard_mutation()
         self.journal_before("install", {"artifact": plan.artifact})
         if plan.artifact == "hermes-node":
+            if self.node_release:
+                self.node_release.install_started = True
             cwd = f"{self._chief_code_root()}/hermes-node"
             user = pwd.getpwnam(os.environ.get("CHIEF_RUNTIME_USER", "root"))
             if user.pw_uid:
@@ -1066,6 +1089,8 @@ class HostOps:
             unit = unit_for(token)
             self.journal_before("restart", {"unit": unit, "token": token})
             if IS_MACOS and token not in DOCKER_TOKENS:
+                if token == "chief-node" and self.node_release and self.node_release.service:
+                    self.node_release.service.reload_launchd()
                 self._restart_launchd(token, unit)
             elif unit.endswith(".service"):
                 subprocess.run([_resolve_tool("systemctl"), "restart", unit], check=True)
@@ -1304,7 +1329,28 @@ def execute_plan(
                     mark_success()
                     return "applied"
                 ops.emit("failed", plan, reason="steady_health_timeout", verification=None)
-            except Deferred:
+            except Deferred as exc:
+                # Leave launchd as observed when its prior plist cannot be
+                # restored; automatic rollback must not retry a bootstrap.
+                if exc.reason == "node_release:plist_restore_failed":
+                    raise
+                release = getattr(ops, "node_release", None)
+                if release:
+                    if release.install_started:
+                        ops.emit("failed", plan, reason=exc.reason, verification=None)
+                        rolled = attempt_rollback_once(plan, ops)
+                        if rolled:
+                            ops.state.update_watermark(plan, applied=False)
+                        return "rolled_back" if rolled else "failed"
+                    # Preflight HOLD must leave the prior checkout/settings in
+                    # place without installing packages or restarting a service.
+                    try:
+                        release.restore_files()
+                    except Deferred:
+                        raise
+                    except Exception:
+                        ops.emit("failed", plan, reason="node_release:hold_restore_failed", verification=None)
+                        return "failed"
                 raise
             except Exception as exc:
                 ops.emit("failed", plan, reason=type(exc).__name__, verification=None)
@@ -1315,6 +1361,8 @@ def execute_plan(
                 ops.state.update_watermark(plan, applied=False)
             return "rolled_back" if rolled else "failed"
     except Deferred as exc:
+        if exc.reason.startswith("node_release:"):
+            ops.journal_before("node_release_hold", {"target_ref": plan.raw["target_ref"], "reason": exc.reason})
         ops.emit("deferred", plan, reason=exc.reason, idle_snapshot=exc.snapshot)
         return "deferred"
     except Exception as exc:
@@ -1323,6 +1371,28 @@ def execute_plan(
 
 
 def attempt_rollback_once(plan: VerifiedPlan, ops: HostOps) -> bool:
+    release = getattr(ops, "node_release", None)
+    if plan.artifact == "hermes-node" and release and release.active:
+        if release.rollback_attempted:
+            return False
+        release.rollback_attempted = True
+        ops.journal_before("rollback", {"artifact": plan.artifact, "running_ref": release.previous_node,
+                                        "chief_spec_ref": release.previous_spec})
+        try:
+            release.restore_files()
+            ops.install_restart_required(plan)
+            ops.restart_units(plan)
+            proof = ops.poll_runtime_ack(dataclasses.replace(plan, raw={**plan.raw,
+                                         "target_ref": release.previous_node}), iso_now())
+            if proof:
+                ops.emit("rolled_back", plan, rollback_ref=release.previous_node, verification=proof)
+                return True
+            ops.emit("failed", plan, reason="rollback_unverified", verification=None)
+        except Deferred:
+            raise
+        except Exception:
+            ops.emit("failed", plan, reason="node_release:rollback_failed", verification=None)
+        return False
     lkg_path = ops.state.state_dir / "last-known-good.json"
     lkg = ops.state.read_json(lkg_path, {}).get(plan.artifact)
     if not lkg or lkg.get("restore_method") not in {"git_checkout+uv_install+systemd_restart"}:

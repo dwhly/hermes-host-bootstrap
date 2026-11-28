@@ -1,0 +1,61 @@
+{
+  "provenance": "Ubuntu systemd 255.4-1ubuntu8.18: captured offline from libsystemd-shared-255.so shell_maybe_quote(value, 0), the strv renderer called by systemctl show. No service manager was contacted.",
+  "source": "https://github.com/systemd/systemd/blob/v255/src/shared/bus-print-properties.c",
+  "cases": [
+    {
+      "output": "Environment=PLAIN=a=b=c EMPTY=\n",
+      "expected": {
+        "PLAIN": "a=b=c",
+        "EMPTY": ""
+      }
+    },
+    {
+      "output": "Environment=\"SPACES=two words\"\n",
+      "expected": {
+        "SPACES": "two words"
+      }
+    },
+    {
+      "output": "Environment=\"QUOTES=he said \\\"hi\\\" and 'bye'\"\n",
+      "expected": {
+        "QUOTES": "he said \"hi\" and 'bye'"
+      }
+    },
+    {
+      "output": "Environment=\"HERMES_UNIT_PATHS=[\\\"/etc/systemd/system/hermes-gateway.service\\\"]\"\n",
+      "expected": {
+        "HERMES_UNIT_PATHS": "[\"/etc/systemd/system/hermes-gateway.service\"]"
+      }
+    },
+    {
+      "output": "Environment=\"HERMES_UNIT_PATHS=[\\\"/tmp/a b.service\\\", \\\"/tmp/quoted\\\\\\\"unit.service\\\"]\"\n",
+      "expected": {
+        "HERMES_UNIT_PATHS": "[\"/tmp/a b.service\", \"/tmp/quoted\\\"unit.service\"]"
+      }
+    },
+    {
+      "output": "Environment=\"SPECIAL=\\$HOME \\`literal\\` \\\\path\"\n",
+      "expected": {
+        "SPECIAL": "$HOME `literal` \\path"
+      }
+    },
+    {
+      "output": "Environment=\"CONTROL=tab\\there\\nnext\"\n",
+      "expected": {
+        "CONTROL": "tab\there\nnext"
+      }
+    },
+    {
+      "output": "Environment=UNICODE=café\n",
+      "expected": {
+        "UNICODE": "café"
+      }
+    },
+    {
+      "output": "Environment=WORD=non breaking\n",
+      "expected": {
+        "WORD": "non breaking"
+      }
+    }
+  ]
+}

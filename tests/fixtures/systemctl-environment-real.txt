@@ -1,0 +1,1 @@
+Environment=HERMES_INSTALL_ROOT=/usr/local/lib/hermes-agent "HERMES_UNIT_PATHS=[\"/root/.config/systemd/user/hermes-gateway.service\"]"
