@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# converge: auto
+# converge-preserved: auto
 # Interim tier 2 updater approved by Dan 2026-11-23. Retire at lock cutover.
 # N0 owns both the helper symlink and its schedule; no module 99 rerun needed.
 set -euo pipefail
@@ -10,39 +12,29 @@ source "$REPO_ROOT/lib/common.sh"
 # common.sh adds Homebrew first; preserve caller shims for this module.
 export PATH="$original_path:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+step "Fleet coding CLI updater"
+if ! module_selected N0-fleet-update-tools; then
+  [[ "${FLEET_MODULE_CONVERGE:-0}" != 1 ]] || exit 78
+  exit 0
+fi
+
 python=python3
 if [[ "$OS" == macos ]]; then
   if [[ -x /opt/homebrew/bin/python3 ]]; then python=/opt/homebrew/bin/python3
   elif [[ -x /usr/local/bin/python3 ]]; then python=/usr/local/bin/python3
   elif [[ "$(command -v python3)" == /usr/bin/python3 ]] && ! xcode-select -p >/dev/null 2>&1; then
     warn "fleet-update-tools requires Python 3; install Homebrew Python"
-    exit 0
+    exit "${FLEET_MODULE_CONVERGE:-0}"
   fi
 fi
 
-step "Fleet coding CLI updater"
-if ! tier_allows E; then
-  skip "fleet-update-tools: unsupported tier"
-  exit 0
-fi
-if is_skipped fleet-update-tools; then
-  skip "fleet-update-tools: opted out via --skip (left as is)"
-  exit 0
-fi
-if [[ "$OS" == macos ]]; then
-  # All Mac roles use the user LaunchAgent.
-  if ! role_includes client && ! role_includes server; then
-    skip "fleet-update-tools: unsupported role"
-    exit 0
-  fi
-else
-  if ! role_includes server; then
-    skip "fleet-update-tools: Linux requires role server"
-    exit 0
-  fi
-  if [[ "$(uname -s)" != Linux ]] || ! have systemctl; then
-    skip "fleet-update-tools: Linux systemd required"
-    exit 0
+# Unattended Linux installation must not silently replace another user's job
+# with a root job. Persist the intended owner in ~/.hermes-bootstrap.conf (or
+# supply it in the updater environment). macOS always uses the invoking user.
+if [[ "${FLEET_MODULE_CONVERGE:-0}" == 1 && "$OS" != macos ]]; then
+  if [[ "$(id -u)" != 0 || -z "${FLEET_TOOLS_USER:-}" ]]; then
+    err "fleet-update-tools convergence requires root and explicit FLEET_TOOLS_USER"
+    exit 77
   fi
 fi
 
@@ -56,18 +48,18 @@ as_tools_user() { "$@"; }
 if [[ "$OS" != macos && -n "${FLEET_TOOLS_USER:-}" && "$FLEET_TOOLS_USER" != "$tools_user" ]]; then
   if [[ "$(id -u)" != 0 ]]; then
     warn "fleet-update-tools: FLEET_TOOLS_USER requires root; skipping"
-    exit 0
+    exit "${FLEET_MODULE_CONVERGE:-0}"
   fi
   tools_home="$(getent passwd "$FLEET_TOOLS_USER" | cut -d: -f6)"
   if [[ -z "$tools_home" || ! -d "$tools_home" ]]; then
     warn "fleet-update-tools: user $FLEET_TOOLS_USER has no home; skipping"
-    exit 0
+    exit "${FLEET_MODULE_CONVERGE:-0}"
   fi
   tools_user="$FLEET_TOOLS_USER"
   as_tools_user() { runuser -u "$tools_user" -- "$@"; }
   if ! as_tools_user test -r "$script"; then
     warn "fleet-update-tools: $tools_user cannot read $script; skipping"
-    exit 0
+    exit "${FLEET_MODULE_CONVERGE:-0}"
   fi
 fi
 as_tools_user mkdir -p "$tools_home/.local/bin" "$tools_home/.local/state/fleet-update-tools"
@@ -109,6 +101,7 @@ PY
     exec 8>>"$HOME/.local/state/fleet-update-tools/lock"
     if ! perl -MFcntl=:flock -e 'open(my $f, ">>&=", 8) or exit 2; $SIG{ALRM} = sub { exit 1 }; alarm 300; flock($f, LOCK_EX) or exit 2; alarm 0;'; then
       warn "$label updater lock unavailable after waiting up to 300 s; skipping reload"
+      [[ "${FLEET_MODULE_CONVERGE:-0}" != 1 ]] || exit 75
       exit 0
     fi
   fi
@@ -177,6 +170,7 @@ UNIT
       state="$($SUDO systemctl show -p ActiveState --value "$unit.service" 2>/dev/null || true)"
       if [[ "$state" =~ ^(active|activating|deactivating|reloading)$ ]]; then
         warn "$unit is running; skipping reload"
+        [[ "${FLEET_MODULE_CONVERGE:-0}" != 1 ]] || exit 75
         exit 0
       fi
       exec 8>/dev/null
@@ -184,6 +178,7 @@ UNIT
       exec 8>>"$tools_home/.local/state/fleet-update-tools/lock"
       if ! perl -MFcntl=:flock -e 'open(my $f, ">>&=", 8) or exit 2; $SIG{ALRM} = sub { exit 1 }; alarm 300; flock($f, LOCK_EX) or exit 2; alarm 0;'; then
         warn "$unit updater lock unavailable after waiting up to 300 s; skipping reload"
+        [[ "${FLEET_MODULE_CONVERGE:-0}" != 1 ]] || exit 75
         exit 0
       fi
     fi

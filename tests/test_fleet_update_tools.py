@@ -494,7 +494,8 @@ def test_module_mac_reload_fails_if_still_loaded(module):
 
 
 @pytest.mark.parametrize("mode", ["release", "timeout", "unchanged"])
-def test_module_mac_waits_for_updater_before_reload(module, mode):
+@pytest.mark.parametrize("converge", [False, True])
+def test_module_mac_waits_for_updater_before_reload(module, mode, converge):
     repo, home, env = module
     bootstrap(module)
     plist = home / "Library/LaunchAgents/com.hermes.fleet-update-tools.plist"
@@ -504,6 +505,10 @@ def test_module_mac_waits_for_updater_before_reload(module, mode):
     calls.write_text("")
     ready = repo.parent / "waiting"
     env.update(TEST_WAITING=str(ready), REAL_PERL=REAL_PERL)
+    args = ["bash", str(repo / "bootstrap.sh"), "--only=N0-fleet-update-tools"]
+    if converge:
+        env["FLEET_MODULE_CONVERGE"] = "1"
+        args = ["bash", str(repo / "lib/N0-fleet-update-tools.sh")]
     # Keep real blocking flock, reducing only the 300-second alarm in this test.
     executable(repo.parent / "bin/perl", '''#!/usr/bin/env python3
 import os, pathlib, sys
@@ -516,7 +521,7 @@ os.execv(os.environ['REAL_PERL'], [os.environ['REAL_PERL']] + a)
 ''')
     with (home / ".local/state/fleet-update-tools/lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with subprocess.Popen(["bash", str(repo / "bootstrap.sh"), "--only=N0-fleet-update-tools"],
+        with subprocess.Popen(args,
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True) as process:
             try:
@@ -536,7 +541,7 @@ os.execv(os.environ['REAL_PERL'], [os.environ['REAL_PERL']] + a)
                     if mode == "release":
                         fcntl.flock(lock, fcntl.LOCK_UN)
                     stdout, stderr = process.communicate(timeout=10)
-                assert process.returncode == 0
+                assert process.returncode == (75 if converge and mode == "timeout" else 0)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 if process.poll() is None:
@@ -975,7 +980,8 @@ def test_native_remains_updatable_after_offline_rollback(fleet):
 
 
 @pytest.mark.parametrize("case", ["installs", "no_home", "running"])
-def test_module_linux_installs_for_another_user(module, tmp_path, case):
+@pytest.mark.parametrize("converge", [False, True])
+def test_module_linux_installs_for_another_user(module, tmp_path, case, converge):
     _, home, env = module
     other = tmp_path / "other-home"
     if case != "no_home":
@@ -989,7 +995,13 @@ def test_module_linux_installs_for_another_user(module, tmp_path, case):
     env.update(TEST_OS="Linux", FLEET_TOOLS_USER="clihost")
     if case == "running":
         env["TEST_ACTIVE"] = "1"
-    result = command(["bash", module[0] / "bootstrap.sh", "--only=N0-fleet-update-tools", "--role=server"], env)
+    if converge:
+        env.update(FLEET_MODULE_CONVERGE="1", ROLE="server")
+        result = command(["bash", module[0] / "lib/N0-fleet-update-tools.sh"], env, check=False)
+        expected = 77 if os.getuid() != 0 else {"installs": 0, "no_home": 1, "running": 75}[case]
+        assert result.returncode == expected
+    else:
+        result = command(["bash", module[0] / "bootstrap.sh", "--only=N0-fleet-update-tools", "--role=server"], env)
     output = result.stdout + result.stderr
     service = Path(env["HERMES_SYSTEMD_DIR"]) / "hermes-fleet-update-tools.service"
     if os.getuid() != 0:
@@ -1010,3 +1022,41 @@ def test_module_linux_installs_for_another_user(module, tmp_path, case):
     text = service.read_text()
     assert "User=clihost\n" in text and 'Environment="HOME=' + str(other) + '"' in text
     assert "daemon-reload" in calls and "start hermes-fleet-update-tools.timer" in calls
+
+
+def test_module_linux_convergence_requires_explicit_owner(module):
+    repo, home, env = module
+    env.update(TEST_OS="Linux", FLEET_MODULE_CONVERGE="1", ROLE="server")
+    env.pop("FLEET_TOOLS_USER", None)
+    result = command(["bash", repo / "lib/N0-fleet-update-tools.sh"], env, check=False)
+    assert result.returncode == 77
+    assert not (home / ".local/bin/fleet-update-tools").exists()
+    assert not Path(env["HERMES_SYSTEMD_DIR"]).exists()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="N0 convergence requires Linux root")
+def test_module_linux_convergence_lock_timeout_is_temporary(module):
+    repo, home, env = module
+    env.update(TEST_OS="Linux", FLEET_MODULE_CONVERGE="1", ROLE="server",
+               FLEET_TOOLS_USER=__import__("pwd").getpwuid(os.getuid()).pw_name,
+               REAL_PERL=REAL_PERL)
+    executable(repo.parent / "bin/perl", '''#!/usr/bin/env python3
+import os, sys
+a = sys.argv[1:]
+code = a[a.index('-e') + 1]
+assert 'alarm 300' in code and 'LOCK_EX' in code and 'LOCK_NB' not in code
+a[a.index('-e') + 1] = code.replace('alarm 300', 'alarm 1')
+os.execv(os.environ['REAL_PERL'], [os.environ['REAL_PERL']] + a)
+''')
+    lock_path = home / ".local/state/fleet-update-tools/lock"
+    lock_path.parent.mkdir(parents=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = command(["bash", repo / "lib/N0-fleet-update-tools.sh"], env, check=False)
+        assert result.returncode == 75
+        assert "lock unavailable" in result.stdout + result.stderr
+        assert not Path(env["HERMES_SYSTEMD_DIR"]).exists()
+        assert not Path(env["TEST_CALLS"]).exists()
+    command(["bash", repo / "lib/N0-fleet-update-tools.sh"], env)
+    assert (Path(env["HERMES_SYSTEMD_DIR"]) / "hermes-fleet-update-tools.service").exists()
+    assert not (home / ".config/fleet-update/modules-attended").exists()

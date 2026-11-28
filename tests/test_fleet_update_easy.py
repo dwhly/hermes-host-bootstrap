@@ -2,6 +2,7 @@
 import ast
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -158,13 +159,16 @@ def test_current_status_shape(fleet):
     assert report["host"]
     datetime.datetime.strptime(report["ran_at"], "%Y-%m-%dT%H:%M:%SZ")
     assert report["version"] == fleet.git(fleet.repos["hermes-host-bootstrap"], "rev-parse", "HEAD")
-    assert len(report["repos"]) == 4
+    assert len(report["repos"]) == 5
     for row in report["repos"][:3]:
         assert set(row) == {"name", "path", "result", "from", "to", "behind_after", "files"}
         assert row["result"] == "current"
         assert row["from"] == row["to"]
         assert row["behind_after"] == 0 and row["files"] == []
-    snippets = report["repos"][3]
+    modules = report["repos"][3]
+    assert modules["name"] == "bootstrap-modules" and modules["result"] == "current"
+    assert modules["files"] == [{"source": "lib/30-shell.sh", "result": "skipped:attended"}]
+    snippets = report["repos"][4]
     assert snippets["name"] == "shell-snippets" and snippets["result"] == "current"
     assert snippets["files"] == [dict(source=source, path=str(fleet.home / target), result="skipped:absent")
                                  for source, target in SNIPPETS]
@@ -883,8 +887,8 @@ def test_snippets_use_bootstrap_row_path_only_for_same_checkout(fleet, same_chec
     alias.symlink_to(fleet.repos["hermes-host-bootstrap"] if same_checkout
                      else fleet.repos["hermes-automation-wiki"])
     text = fleet.script.read_text()
-    fleet.script.write_text(text.replace('    snippets = inspect_snippets(bootstrap)',
-        '    bootstrap["path"] = str(home / "bootstrap-alias")\n    snippets = inspect_snippets(bootstrap)'))
+    fleet.script.write_text(text.replace('    modules = inspect_modules(bootstrap)',
+        '    bootstrap["path"] = str(home / "bootstrap-alias")\n    modules = inspect_modules(bootstrap)'))
     row = fleet.row("shell-snippets")
     calls = [ast.literal_eval(line) for line in fleet.calls.read_text().splitlines()]
     snippet_calls = [call for call in calls if any(arg in call for arg in
@@ -1410,3 +1414,373 @@ def test_module_preserved_hosts_need_marker(module, host, marked):
     bootstrap(module, "--role=server")
     installed = (Path(env["HERMES_SYSTEMD_DIR"]) / "hermes-fleet-update-easy.timer").exists()
     assert installed == marked
+
+
+AUTO_MODULE = "lib/N0-fleet-update-tools.sh"
+
+
+def publish_module(fleet, body='echo run >> "$HOME/module-runs"\n',
+                   headers="# converge: auto\n", source=AUTO_MODULE):
+    seed = fleet.seeds["hermes-host-bootstrap"]
+    content = "#!/bin/bash\n" + headers + "set -euo pipefail\n" + body
+    shutil.copy2(ROOT / "lib/common.sh", seed / "lib/common.sh")
+    (seed / source).write_text(content)
+    fleet.git(seed, "add", ".")
+    fleet.git(seed, "commit", "-m", "module revision")
+    fleet.git(seed, "push")
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def module_entry(report, source=AUTO_MODULE):
+    row = next(row for row in report["repos"] if row["name"] == "bootstrap-modules")
+    return next(entry for entry in row["files"] if entry["source"] == source)
+
+
+def module_state(fleet):
+    return json.loads((fleet.state / "modules.json").read_text())["modules"][AUTO_MODULE]
+
+
+def test_converge_once_per_changed_hash_after_repo_move(fleet):
+    digest = publish_module(fleet)
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert module_state(fleet)["applied_hash"] == digest
+    assert module_entry(fleet.run())["result"] == "current"
+    fleet.advance("hermes-host-bootstrap")
+    assert module_entry(fleet.run())["result"] == "current"
+    next_digest = publish_module(fleet, 'echo changed >> "$HOME/module-runs"\n')
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert module_state(fleet)["applied_hash"] == next_digest != digest
+    assert (fleet.home / "module-runs").read_text().splitlines() == ["run", "changed"]
+
+
+def test_converge_requires_observed_repo_move(fleet):
+    publish_module(fleet)
+    fleet.git(fleet.repos["hermes-host-bootstrap"], "pull", "--ff-only")
+    fleet.advance("hermes-automation-wiki")
+    assert module_entry(fleet.run())["result"] == "skipped:no_repo_move"
+    assert not (fleet.home / "module-runs").exists()
+    assert not (fleet.state / "modules.json").exists()
+
+
+def test_converge_failure_latched_across_runs_and_unrelated_moves(fleet):
+    good = publish_module(fleet)
+    fleet.run()
+    bad = publish_module(fleet, 'echo failed >> "$HOME/module-runs"\necho private-module-output >&2\nexit 23\n')
+    result = command(["bash", fleet.script], fleet.env)
+    report = json.loads((fleet.state / "status.json").read_text())
+    assert module_entry(report)["result"] == "held:failed"
+    assert module_entry(report)["exit_code"] == 23
+    assert module_state(fleet)["applied_hash"] == good
+    assert module_state(fleet)["attempted_hash"] == bad
+    assert "private-module-output" not in result.stdout + result.stderr + (fleet.state / "log").read_text()
+    assert module_entry(fleet.run())["result"] == "held:latched"
+    fleet.advance("hermes-host-bootstrap")
+    assert module_entry(fleet.run())["result"] == "held:latched"
+    publish_module(fleet, 'echo fixed >> "$HOME/module-runs"\n')
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert (fleet.home / "module-runs").read_text().splitlines() == ["run", "failed", "fixed"]
+
+
+@pytest.mark.parametrize("headers", ["", "# converge: attended\n", "# converge: unknown\n",
+                                     "# converge: auto\n# converge: attended\n", ":\n# converge: auto\n"])
+def test_converge_default_attended_never_runs(fleet, headers):
+    publish_module(fleet, headers=headers)
+    assert module_entry(fleet.run())["result"] == "skipped:attended"
+    assert not (fleet.home / "module-runs").exists()
+    assert not (fleet.state / "modules.json").exists()
+
+
+@pytest.mark.parametrize("preserved", [False, True])
+def test_converge_host_attended_holds_all_modules(fleet, preserved):
+    marker = fleet.home / ".config/fleet-update/modules-attended"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    if preserved:
+        (marker.parent / "preserve-hermes-config").touch()
+    publish_module(fleet, headers="# converge: auto\n# converge-preserved: auto\n")
+    publish_module(fleet, headers="# converge: attended\n", source="lib/N1-attended.sh")
+    assert fleet.row("bootstrap-modules")["result"] == "held:host_attended"
+    before = snapshot(fleet.home)
+    assert "held:host_attended" in fleet.run("--dry-run").stdout
+    assert snapshot(fleet.home) == before
+    assert not (fleet.home / "module-runs").exists()
+    assert not (fleet.state / "modules.json").exists()
+    marker.unlink()
+    fleet.advance("hermes-host-bootstrap")
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert not marker.exists()  # installation never creates the opt-out
+
+
+def test_converge_busy_retries_next_run_without_repo_move(fleet):
+    good = publish_module(fleet)
+    fleet.run()
+    busy = fleet.home / "module-busy"
+    busy.touch()
+    digest = publish_module(fleet, 'echo attempt >> "$HOME/module-runs"\n'
+                            'if [[ -f "$HOME/module-busy" ]]; then exit 75; fi\n')
+    for _ in range(2):
+        entry = module_entry(fleet.run())
+        assert entry["result"] == "held:busy" and entry["exit_code"] == 75
+        assert module_state(fleet)["applied_hash"] == good
+        assert module_state(fleet)["attempted_hash"] == digest
+    assert (fleet.home / "module-runs").read_text().splitlines() == ["run", "attempt", "attempt"]
+    marker = fleet.home / ".config/fleet-update/modules-attended"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    assert fleet.row("bootstrap-modules")["result"] == "held:host_attended"
+    marker.unlink()
+    before = snapshot(fleet.home)
+    assert '"result": "would_apply"' in fleet.run("--dry-run").stdout
+    assert snapshot(fleet.home) == before
+    busy.unlink()
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert module_state(fleet)["applied_hash"] == digest
+    assert module_entry(fleet.run())["result"] == "current"
+    assert (fleet.home / "module-runs").read_text().splitlines() == ["run", "attempt", "attempt", "attempt"]
+
+
+def test_converge_documented_reset_clears_real_failure_latch(fleet):
+    failure = fleet.home / "module-failure"
+    failure.touch()
+    publish_module(fleet, 'echo attempt >> "$HOME/module-runs"\n'
+                   'if [[ -f "$HOME/module-failure" ]]; then exit 23; fi\n')
+    assert module_entry(fleet.run())["result"] == "held:failed"
+    failure.unlink()
+    assert module_entry(fleet.run())["result"] == "held:latched"
+    reset = re.search(r"```sh\n(.*?)\n```", (ROOT / "docs/module-convergence.md").read_text(), re.S).group(1)
+    command(["bash", "-c", reset], fleet.env)
+    assert not (fleet.state / "modules.json").exists()
+    assert module_entry(fleet.run())["result"] == "skipped:no_repo_move"
+    fleet.advance("hermes-host-bootstrap")
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert (fleet.home / "module-runs").read_text().splitlines() == ["attempt", "attempt"]
+
+
+@pytest.mark.parametrize("safe", [False, True])
+def test_converge_preserved_requires_separate_declaration(fleet, safe):
+    marker = fleet.home / ".config/fleet-update/preserve-hermes-config"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    before = snapshot(fleet.home / ".hermes")
+    publish_module(fleet, headers="# converge: auto\n" + ("# converge-preserved: auto\n" if safe else ""))
+    entry = module_entry(fleet.run())
+    assert entry["result"] == ("applied" if safe else "skipped:preserved")
+    assert (fleet.home / "module-runs").exists() == safe
+    assert snapshot(fleet.home / ".hermes") == before
+
+
+def test_converge_dry_run_premerge_preview_has_no_writes(fleet):
+    publish_module(fleet)
+    repo = fleet.repos["hermes-host-bootstrap"]
+    fleet.git(repo, "pull", "--ff-only")
+    publish_module(fleet, 'echo new >> "$HOME/module-runs"\n')
+    fleet.git(repo, "fetch", "origin")
+    before = snapshot(fleet.home)
+    result = fleet.run("--dry-run")
+    assert '"result": "would_apply"' in result.stdout
+    assert "bootstrap-modules: preview against the current (pre-merge) checkout" in result.stdout
+    assert snapshot(fleet.home) == before
+    assert not fleet.state.exists()
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert (fleet.home / "module-runs").read_text() == "new\n"
+
+
+@pytest.mark.parametrize("kind", ["tracked", "untracked", "ignored"])
+def test_converge_dirty_helpers_block_execution(fleet, kind):
+    publish_module(fleet)
+    repo = fleet.repos["hermes-host-bootstrap"]
+    if kind == "tracked":
+        (repo / "other.txt").write_text("local override\n")
+    else:
+        target = "override-helper" if kind == "untracked" else "ignored-helper"
+        if kind == "ignored":
+            (repo / ".git/info/exclude").write_text(target + "\n")
+        (repo / target).write_text("local override\n")
+    assert module_entry(fleet.run())["result"] == "held:dirty_checkout"
+    assert not (fleet.home / "module-runs").exists()
+    assert not (fleet.state / "modules.json").exists()
+
+
+def test_converge_bootstrap_hold_blocks_modules(fleet):
+    publish_module(fleet)
+    fleet.git(fleet.repos["hermes-host-bootstrap"], "checkout", "-b", "work")
+    fleet.git(fleet.repos["hermes-host-bootstrap"], "branch", "--set-upstream-to=origin/main")
+    assert fleet.row("bootstrap-modules")["result"] == "skipped:held:not_on_default"
+    assert not (fleet.home / "module-runs").exists()
+
+
+def test_converge_interrupted_attempt_is_latched(fleet):
+    digest = publish_module(fleet)
+    fleet.state.mkdir(parents=True)
+    (fleet.state / "modules.json").write_text(json.dumps({"version": 1, "modules": {
+        AUTO_MODULE: {"applied_hash": None, "attempted_hash": digest, "result": "applying"}}}))
+    entry = module_entry(fleet.run())
+    assert entry["result"] == "held:latched" and entry["last_result"] == "applying"
+    assert not (fleet.home / "module-runs").exists()
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"version": 2, "modules": {}}',
+    '{"version": 1, "modules": {"lib/N1-test-module.sh": {"result": "applied"}}}'])
+def test_converge_bad_state_fails_closed(fleet, content):
+    publish_module(fleet)
+    fleet.state.mkdir(parents=True)
+    (fleet.state / "modules.json").write_text(content)
+    assert fleet.row("bootstrap-modules")["result"] == "held:state"
+    assert (fleet.state / "modules.json").read_text() == content
+    assert not (fleet.home / "module-runs").exists()
+
+
+@pytest.mark.parametrize("platform", ["Linux", "Darwin"])
+def test_converge_sudo_is_noninteractive_and_denied_on_mac(fleet, platform):
+    executable(fleet.bin / "uname", '#!/bin/sh\necho ' + platform + '\n')
+    executable(fleet.bin / "xcode-select", '#!/bin/sh\nexit 0\n')
+    executable(fleet.bin / "sudo", '#!/bin/sh\nprintf "%s\\n" "$*" > "$HOME/sudo-args"\n[ "$1" = -n ]\n')
+    publish_module(fleet, 'sudo true\necho run >> "$HOME/module-runs"\n')
+    entry = module_entry(fleet.run())
+    assert entry["result"] == ("applied" if platform == "Linux" else "held:failed")
+    if platform == "Linux":
+        assert (fleet.home / "sudo-args").read_text() == "-n true\n"
+    else:
+        assert not (fleet.home / "sudo-args").exists()
+
+
+def test_converge_honours_bootstrap_skip_preferences(fleet):
+    (fleet.home / ".hermes-bootstrap.conf").write_text(
+        "HERMES_DEFAULT_TIER=minimal\nHERMES_DEFAULT_ROLE=server\n"
+        "HERMES_SKIP=fleet-update-tools\nFLEET_TOOLS_USER=tools-owner\n")
+    # A stale inherited skip list must not override bootstrap's configured list.
+    fleet.env["HERMES_SKIP_KEYS"] = "unrelated"
+    publish_module(fleet)
+    report = fleet.run()
+    assert module_entry(report)["result"] == "skipped:not_selected"
+    assert next(r for r in report["repos"] if r["name"] == "bootstrap-modules")["result"] == "skipped:not_selected"
+    assert module_state(fleet)["applied_hash"] is None
+    assert not (fleet.home / "module-runs").exists()
+    (fleet.home / ".hermes-bootstrap.conf").write_text("HERMES_DEFAULT_ROLE=server\n")
+    fleet.advance("hermes-host-bootstrap")
+    assert module_entry(fleet.run())["result"] == "applied"
+
+
+@pytest.mark.parametrize("preferences", ["HERMES_DEFAULT_TIER=invalid", "HERMES_DEFAULT_ROLE=client"])
+def test_converge_honours_bootstrap_tier_and_role(fleet, preferences):
+    executable(fleet.bin / "uname", '#!/bin/sh\necho Linux\n')
+    (fleet.home / ".hermes-bootstrap.conf").write_text(preferences + "\n")
+    publish_module(fleet)
+    assert module_entry(fleet.run())["result"] == "skipped:not_selected"
+    assert not (fleet.home / "module-runs").exists()
+
+
+def test_converge_auto_module_without_shared_selection_fails_closed(fleet):
+    source = "lib/N1-test-module.sh"
+    publish_module(fleet, source=source)
+    assert module_entry(fleet.run(), source)["result"] == "skipped:not_selected"
+    assert not (fleet.home / "module-runs").exists()
+
+
+def test_converge_loads_bootstrap_preferences_without_switching_home(fleet):
+    (fleet.home / ".hermes-bootstrap.conf").write_text(
+        "HERMES_DEFAULT_TIER=minimal\nHERMES_DEFAULT_ROLE=server\n"
+        "HERMES_SKIP=unrelated\nFLEET_TOOLS_USER=tools-owner\n")
+    publish_module(fleet, '''[[ ! -t 0 ]] && [[ ! -t 1 ]]
+[[ "$HERMES_NONINTERACTIVE" == 1 && "$FLEET_MODULE_CONVERGE" == 1 ]]
+printf '%s\\n' "$TIER" "$ROLE" "$HERMES_SKIP_KEYS" "$FLEET_TOOLS_USER" "$HOME" "$REPO_ROOT" > "$HOME/module-env"
+''')
+    assert module_entry(fleet.run())["result"] == "applied"
+    assert (fleet.home / "module-env").read_text().splitlines() == [
+        "minimal", "server", "unrelated", "tools-owner", str(fleet.home),
+        str(fleet.repos["hermes-host-bootstrap"])]
+
+
+def test_converge_records_attempt_before_launch(fleet):
+    publish_module(fleet, '''python3 - <<'PY'
+import json, os
+from pathlib import Path
+entry = json.loads((Path.home() / '.local/state/fleet-update-easy/modules.json').read_text())['modules']['lib/N0-fleet-update-tools.sh']
+assert entry['result'] == 'applying' and entry['attempted_hash'] and entry['applied_hash'] is None
+PY
+''')
+    assert module_entry(fleet.run())["result"] == "applied"
+
+
+def test_converge_state_write_failure_prevents_launch(fleet):
+    publish_module(fleet)
+    patch_snippet_python(fleet, '''import tempfile
+original = tempfile.mkstemp
+def mkstemp(*args, **kwargs):
+    if kwargs.get('prefix') == '.modules.json.':
+        raise OSError('private state failure')
+    return original(*args, **kwargs)
+tempfile.mkstemp = mkstemp
+''')
+    result = command(["bash", fleet.script], fleet.env, check=False)
+    assert result.returncode == 1
+    assert "module convergence failed (OSError)" in (fleet.state / "status.json").read_text()
+    assert "private state failure" not in result.stdout + result.stderr + (fleet.state / "log").read_text()
+    assert not (fleet.home / "module-runs").exists()
+
+
+def test_converge_timeout_kills_helpers_and_latches(fleet):
+    publish_module(fleet, '''trap '' TERM
+(trap '' TERM; sleep 2; echo escaped > "$HOME/module-escaped") &
+wait
+''')
+    patch_snippet_python(fleet, '''import subprocess
+original = subprocess.Popen.wait
+def wait(self, timeout=None):
+    if isinstance(self.args, list) and 'fleet-module' in self.args and timeout in (600, 10):
+        timeout = .1
+    return original(self, timeout=timeout)
+subprocess.Popen.wait = wait
+''')
+    assert module_entry(fleet.run())["result"] == "held:timeout"
+    assert module_entry(fleet.run())["result"] == "held:latched"
+    time.sleep(2)
+    assert not (fleet.home / "module-escaped").exists()
+
+
+def test_converge_actual_auto_inventory_is_conservative():
+    auto = [path.name for path in (ROOT / "lib").glob("*.sh")
+            if "# converge: auto" in path.read_text().splitlines()]
+    assert auto == ["N0-fleet-update-tools.sh"]
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="N0 convergence requires Linux root")
+@pytest.mark.parametrize("busy", [False, True])
+def test_converge_n0_on_preserved_host_keeps_tools_user_boundary(fleet, busy):
+    seed = fleet.seeds["hermes-host-bootstrap"]
+    for source in ("lib/common.sh", "lib/N0-fleet-update-tools.sh", "scripts/fleet-update-tools"):
+        shutil.copy2(ROOT / source, seed / source)
+    fleet.git(seed, "add", ".")
+    fleet.git(seed, "commit", "-m", "install reviewed N0")
+    fleet.git(seed, "push")
+    marker = fleet.home / ".config/fleet-update/preserve-hermes-config"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    (fleet.home / ".hermes-bootstrap.conf").write_text("FLEET_TOOLS_USER=clihost\nHERMES_DEFAULT_ROLE=server\n")
+    other = fleet.tmp / "tools-home"
+    (other / ".hermes").mkdir(parents=True)
+    (other / ".hermes/config.yaml").write_text("owner preferences\n")
+    before = snapshot(fleet.home / ".hermes"), snapshot(other / ".hermes")
+    calls = fleet.tmp / "scheduler-calls"
+    units = fleet.tmp / "systemd"
+    fleet.env.update(HERMES_SYSTEMD_DIR=str(units), TEST_SCHEDULER_CALLS=str(calls))
+    executable(fleet.bin / "getent", '#!/bin/sh\necho "clihost:x:4242:4242::' + str(other) + ':/bin/sh"\n')
+    executable(fleet.bin / "runuser", '#!/bin/sh\necho "runuser $*" >> "$TEST_SCHEDULER_CALLS"\nshift 3\nexec "$@"\n')
+    executable(fleet.bin / "systemctl", '#!/bin/sh\necho "$*" >> "$TEST_SCHEDULER_CALLS"\n'
+               'if [ "$1" = show ]; then [ -f "$HOME/tools-busy" ] && echo activating || echo inactive; fi\n')
+    source = "lib/N0-fleet-update-tools.sh"
+    if busy:
+        (fleet.home / "tools-busy").touch()
+        entry = module_entry(fleet.run(), source)
+        assert entry["result"] == "held:busy" and entry["exit_code"] == 75
+        assert not units.exists()
+        (fleet.home / "tools-busy").unlink()
+    assert module_entry(fleet.run(), source)["result"] == "applied"
+    assert "User=clihost\n" in (units / "hermes-fleet-update-tools.service").read_text()
+    assert (other / ".local/bin/fleet-update-tools").is_symlink()
+    assert not (fleet.home / ".local/bin/fleet-update-tools").exists()
+    assert not (other / ".local/state/fleet-update-tools/lock").exists()
+    assert "runuser -u clihost -- mkdir" in calls.read_text()
+    assert "restart " not in calls.read_text() and "start hermes-fleet-update-tools.service" not in calls.read_text()
+    assert before == (snapshot(fleet.home / ".hermes"), snapshot(other / ".hermes"))
+    assert not (fleet.home / ".config/fleet-update/modules-attended").exists()

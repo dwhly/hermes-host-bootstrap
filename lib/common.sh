@@ -238,3 +238,38 @@ is_skipped() {
   done
   return 1
 }
+
+# Whole-module selection shared by bootstrap modules and unattended convergence.
+# When promoting a module to auto, move its existing gates here and call this
+# predicate from the module too. Unreviewed module names fail closed.
+module_selected() {
+  case "$1" in
+    N0-fleet-update-tools)
+      if ! tier_allows E; then
+        skip "fleet-update-tools: unsupported tier"
+        return 1
+      fi
+      if is_skipped fleet-update-tools; then
+        skip "fleet-update-tools: opted out via --skip (left as is)"
+        return 1
+      fi
+      if [[ "$OS" == macos ]]; then
+        # All Mac roles use the user LaunchAgent.
+        if ! role_includes client && ! role_includes server; then
+          skip "fleet-update-tools: unsupported role"
+          return 1
+        fi
+      else
+        if ! role_includes server; then
+          skip "fleet-update-tools: Linux requires role server"
+          return 1
+        fi
+        if [[ "$(uname -s)" != Linux ]] || ! have systemctl; then
+          skip "fleet-update-tools: Linux systemd required"
+          return 1
+        fi
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+}

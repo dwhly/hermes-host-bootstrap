@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tier 1 easy repos and installed shell snippets. Symlinked by M9-fleet-update-easy.
-# --dry-run prints repo/snippet plans and cached rev-list counts; no writes.
+# Tier 1 easy repos, opt-in modules and shell snippets. Symlinked by M9.
+# --dry-run prints plans and cached rev-list counts; no writes.
 # Keep the entire runner in a function: fast-forwarding this checkout may replace
 # this script while it is running. Bash parses the function before invoking it.
 set -euo pipefail
@@ -31,10 +31,12 @@ main() {
   python3 - "${BASH_SOURCE[0]}" "$dry" "$no_git" <<'PY'
 import datetime
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import stat
 import subprocess
@@ -300,6 +302,202 @@ def atomic_write(path, content):
             os.unlink(temporary)
 
 
+MODULE_NAME = re.compile(r"lib/[0-9A-Z][0-9A-Z]-[A-Za-z0-9_-]+\.sh\Z")
+MODULE_HASH = re.compile(r"[0-9a-f]{64}\Z")
+MODULE_COMMAND = r'''
+set -euo pipefail
+export HERMES_NONINTERACTIVE=1 FLEET_MODULE_CONVERGE=1
+# These are reviewed modules, not a shell sandbox. Block password prompts even
+# in their child shells; a Mac auto module must never need root.
+sudo() { command sudo -n "$@"; }
+if [[ "$(uname -s)" == Darwin ]]; then sudo() { return 77; }; fi
+export -f sudo
+if [[ -f "$HOME/.hermes-bootstrap.conf" ]]; then
+  source "$HOME/.hermes-bootstrap.conf"
+fi
+export REPO_ROOT="$1" HERMES_NONINTERACTIVE=1 FLEET_MODULE_CONVERGE=1
+export SUDO='sudo -n' FLEET_TOOLS_USER
+export TIER="${HERMES_DEFAULT_TIER:-recommended}"
+export ROLE="${HERMES_DEFAULT_ROLE:-${ROLE:-}}"
+export HERMES_SKIP_KEYS="${HERMES_SKIP:-}"
+SKIP_KEYS=()
+original_path="$PATH"
+source "$REPO_ROOT/lib/common.sh"
+export PATH="$original_path" ROLE
+module="${2##*/}"
+module_selected "${module%.sh}" || exit 78
+exec /bin/bash "$1/$2"
+'''
+
+
+def module_declarations(content):
+    # Only exact declarations in the leading comment block count. Missing,
+    # conflicting or unrecognized declarations default to attended.
+    headers = []
+    for line in content.splitlines():
+        if line and not line.startswith(b"#"):
+            break
+        headers.append(line)
+    auto = [line for line in headers if line.startswith(b"# converge:")]
+    preserved = [line for line in headers if line.startswith(b"# converge-preserved:")]
+    return auto == [b"# converge: auto"], preserved == [b"# converge-preserved: auto"]
+
+
+def load_modules():
+    reason, _, content = read_copy(state / "modules.json")
+    if reason == "skipped:absent":
+        return {"version": 1, "modules": {}}
+    if reason:
+        raise ValueError("unreadable module state")
+    saved = json.loads(content)
+    if not isinstance(saved, dict) or saved.get("version") != 1 or not isinstance(saved.get("modules"), dict):
+        raise ValueError("invalid module state")
+    for name, record in saved["modules"].items():
+        if not MODULE_NAME.fullmatch(name) or not isinstance(record, dict):
+            raise ValueError("invalid module record")
+        for key in ("applied_hash", "attempted_hash"):
+            digest = record.get(key)
+            if digest is not None and (not isinstance(digest, str) or not MODULE_HASH.fullmatch(digest)):
+                raise ValueError("invalid module hash")
+        if (record.get("result") not in ("applying", "applied", "held:failed", "held:timeout",
+                                        "held:busy", "skipped:not_selected")
+                or record.get("attempted_hash") is None
+                or (record["result"] == "applied" and record.get("applied_hash") != record["attempted_hash"])):
+            raise ValueError("invalid module result")
+    return saved
+
+
+def run_auto_module(checkout, source):
+    # No TTY, stdin, or module output in status/logs (which may contain secrets).
+    # A timeout ends the whole child group, including a hung installer helper.
+    module_env = dict(env)
+    module_env.pop("BASH_ENV", None)
+    module_env.pop("ENV", None)
+    with subprocess.Popen(["/bin/bash", "-c", MODULE_COMMAND, "fleet-module", str(checkout), source],
+                          cwd=str(checkout), env=module_env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          start_new_session=True) as child:
+        try:
+            code = child.wait(timeout=600)
+            return {0: "applied", 75: "held:busy", 78: "skipped:not_selected"}.get(code, "held:failed"), code
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            return "held:timeout", None
+
+
+def inspect_modules(bootstrap):
+    row = dict(name="bootstrap-modules", path=str(root), result="current",
+               **{"from": None, "to": None, "behind_after": None, "files": []})
+    if (home / ".config/fleet-update/modules-attended").exists():
+        row["result"] = "held:host_attended"
+        return row
+    if bootstrap is None:
+        row["result"] = "skipped:no_bootstrap_row"
+        return row
+    checkout = Path(bootstrap["path"])
+    result = bootstrap["result"]
+    if checkout.resolve() != root:
+        row["result"] = "skipped:checkout_mismatch"
+        return row
+    moved = result.startswith("updated ") and bootstrap["from"] != bootstrap["to"]
+    would_move = dry and result.startswith("would_update ")
+    if not (moved or would_move or result == "current"):
+        row["result"] = result if result.startswith("skipped:") else "skipped:" + result
+        return row
+    try:
+        saved = load_modules()
+    except (OSError, ValueError):
+        row["result"] = "held:state"
+        return row
+    if dry:
+        print("bootstrap-modules: preview against the current (pre-merge) checkout; requires a repo move unless retrying busy")
+    preserved = (home / ".config/fleet-update/preserve-hermes-config").exists()
+    try:
+        tree = git(checkout, "ls-tree", "-r", "-z", "HEAD", "--", "lib").stdout
+        for item in tree.split(b"\0"):
+            if not item:
+                continue
+            metadata, source_bytes = item.split(b"\t", 1)
+            source = os.fsdecode(source_bytes)
+            if not MODULE_NAME.fullmatch(source):
+                continue
+            entry = dict(source=source, result="skipped:attended")
+            row["files"].append(entry)
+            if metadata.split()[0] not in (b"100644", b"100755"):
+                continue
+            content = git(checkout, "show", "HEAD:" + source).stdout
+            auto, preserve_safe = module_declarations(content)
+            if not auto:
+                continue
+            digest = hashlib.sha256(content).hexdigest()
+            entry["hash"] = digest
+            previous = saved["modules"].get(source, {})
+            retry_busy = previous.get("attempted_hash") == digest and previous.get("result") == "held:busy"
+            if preserved and not preserve_safe:
+                entry["result"] = "skipped:preserved"
+            elif (previous.get("attempted_hash") == digest
+                  and previous.get("result") in ("applying", "held:failed", "held:timeout")):
+                entry["result"] = "held:latched"
+                entry["last_result"] = previous["result"]
+                if "exit_code" in previous:
+                    entry["exit_code"] = previous["exit_code"]
+            elif previous.get("applied_hash") == digest:
+                entry["result"] = "current"
+            elif not (moved or would_move or retry_busy):
+                entry["result"] = "skipped:no_repo_move"
+            elif git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignored").stdout:
+                # Modules source helpers and install assets. A clean module file
+                # alone is insufficient: do not execute local helper overrides.
+                entry["result"] = "held:dirty_checkout"
+            elif dry:
+                entry["result"] = "would_apply"
+            else:
+                # Persist before spawning. A crash or failed final write leaves
+                # an 'applying' latch; only a known busy outcome permits retry.
+                record = dict(applied_hash=previous.get("applied_hash"),
+                              attempted_hash=digest, result="applying")
+                saved["modules"][source] = record
+                atomic_write(state / "modules.json", json.dumps(saved, indent=2) + "\n")
+                try:
+                    outcome, code = run_auto_module(checkout, source)
+                except OSError:
+                    outcome, code = "held:failed", None
+                record.update(result=outcome, exit_code=code)
+                if outcome == "applied":
+                    record["applied_hash"] = digest
+                entry.update(result=outcome, exit_code=code)
+                atomic_write(state / "modules.json", json.dumps(saved, indent=2) + "\n")
+    except Exception as exc:
+        row["result"] = "error"
+        row["message"] = "module convergence failed ({})".format(type(exc).__name__)
+        return row
+    holds = [entry["result"] for entry in row["files"] if entry["result"].startswith("held:")]
+    applied = sum(entry["result"] == "applied" for entry in row["files"])
+    if holds:
+        row["result"] = holds[0]
+    elif applied:
+        row["result"] = "applied {}".format(applied)
+    elif any(entry["result"] == "would_apply" for entry in row["files"]):
+        row["result"] = "would_apply"
+    elif any(entry["result"] == "skipped:no_repo_move" for entry in row["files"]):
+        row["result"] = "skipped:no_repo_move"
+    elif any(entry["result"] == "skipped:not_selected" for entry in row["files"]):
+        row["result"] = "skipped:not_selected"
+    return row
+
+
 SNIPPETS = [
     ("dotfiles/aliases.sh", ".hermes-host-bootstrap.aliases.sh"),
     ("dotfiles/zshrc-snippet.sh", ".hermes-host-bootstrap.zshrc"),
@@ -506,6 +704,10 @@ try:
               " " + row["message"] if "message" in row else
               " " + json.dumps(row["files"]) if row["files"] else ""))
     bootstrap = next((row for row in report["repos"] if row["name"] == "hermes-host-bootstrap"), None)
+    modules = inspect_modules(bootstrap)
+    report["repos"].append(modules)
+    print("bootstrap-modules: {}{}".format(modules["result"],
+          " " + json.dumps(modules["files"]) if modules["files"] else ""))
     snippets = inspect_snippets(bootstrap)
     report["repos"].append(snippets)
     summary = snippets["result"]

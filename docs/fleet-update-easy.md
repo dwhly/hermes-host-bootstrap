@@ -56,7 +56,13 @@ disabled for these operations. SSH defaults to `BatchMode=yes` only when neither
 `core.sshCommand` nor `GIT_SSH_COMMAND` is set. A concurrent invocation prints
 `busy` and exits 0.
 
-After the three repository rows, `repos` contains one `shell-snippets` row. It
+After the three repository rows, `repos` contains a `bootstrap-modules` row and
+one `shell-snippets` row. Reviewed modules can opt into unattended, hash-based
+installation after a bootstrap fast-forward; failures latch until the module
+changes. See [module convergence](module-convergence.md) for the initial auto
+list, preserved-host rules, target-user requirements, and state format.
+
+The `shell-snippets` row
 looks up `hermes-host-bootstrap` by name and uses that row's path for every source
 read and snippet Git command. That path must resolve to the running script's
 checkout; otherwise the snippets report `skipped:checkout_mismatch`. Using the
