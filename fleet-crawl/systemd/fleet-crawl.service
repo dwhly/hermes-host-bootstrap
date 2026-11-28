@@ -1,0 +1,30 @@
+[Unit]
+Description=fleet-crawl relay (fleet common service: shared web_search/web_extract; nodes hold no vendor key)
+Documentation=http://100.122.202.37:8765/wiki/components/fleet-crawl.html
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+EnvironmentFile=/etc/fleet-crawl/fleet-crawl.conf
+EnvironmentFile=/etc/fleet-crawl/secrets.env
+ExecStart=/usr/bin/python3 /opt/fleet-crawl/fleet_crawl_relay.py
+Restart=always
+RestartSec=5
+DynamicUser=yes
+LogsDirectory=fleet-crawl
+LogsDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
