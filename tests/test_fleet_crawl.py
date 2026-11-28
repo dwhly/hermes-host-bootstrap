@@ -35,6 +35,13 @@ class FakeUpstream(BaseHTTPRequestHandler):
         FakeUpstream.calls.append({"method": self.command, "path": self.path,
                                    "auth": self.headers.get("Authorization"), "body": body,
                                    "ua": self.headers.get("User-Agent")})
+        if self.path.startswith("/v2/redirect-"):
+            target = {"cross": f"http://127.0.0.1:{Collector.port}/steal", "same": "/admin/keys"}[self.path.split("-", 1)[1]]
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         code = 402 if self.path.startswith("/v2/paywalled") else 200
         out = json.dumps({"success": code == 200, "echo": body.decode() or None}).encode()
         self.send_response(code)
@@ -44,6 +51,21 @@ class FakeUpstream(BaseHTTPRequestHandler):
         self.wfile.write(out)
 
     do_GET = do_POST = do_DELETE = _h
+
+
+class Collector(BaseHTTPRequestHandler):
+    """A different origin: must never receive any request (and so never the key)."""
+    calls = []
+    port = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        Collector.calls.append(self.headers.get("Authorization"))
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+
+    do_POST = do_GET
 
 
 class StaticNames:
@@ -65,6 +87,9 @@ class RelayTests(unittest.TestCase):
     def setUpClass(cls):
         cls.up = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
         serve(cls.up)
+        cls.col = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+        Collector.port = cls.col.server_address[1]
+        serve(cls.col)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.log = pathlib.Path(cls.tmp.name) / "requests.tsv"
         env = {"FLEETCRAWL_UPSTREAM": f"http://127.0.0.1:{cls.up.server_address[1]}",
@@ -75,10 +100,11 @@ class RelayTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown(); cls.up.shutdown(); cls.tmp.cleanup()
+        cls.srv.shutdown(); cls.up.shutdown(); cls.col.shutdown(); cls.tmp.cleanup()
 
     def setUp(self):
         FakeUpstream.calls.clear()
+        Collector.calls.clear()
 
     def req(self, path, body=None, method="POST", headers=None):
         r = urllib.request.Request(self.base + path, data=body, method=method, headers=headers or {})
@@ -111,6 +137,37 @@ class RelayTests(unittest.TestCase):
             code, _ = self.req(p, b"{}")
             self.assertEqual(code, 404, p)
         self.assertEqual(FakeUpstream.calls, [])
+
+    def test_upstream_redirects_are_not_followed(self):
+        for kind in ("cross", "same"):
+            code, _ = self.req(f"/v2/redirect-{kind}", b"{}")
+            self.assertEqual(code, 302, kind)
+        self.assertEqual(Collector.calls, [])
+        self.assertEqual([c["path"] for c in FakeUpstream.calls], ["/v2/redirect-cross", "/v2/redirect-same"])
+
+    def test_chunked_body_is_refused_without_upstream_call(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+        c.putrequest("POST", "/v2/scrape")
+        c.putheader("Transfer-Encoding", "chunked")
+        c.endheaders()
+        c.send(b"2\r\n{}\r\n0\r\n\r\n")
+        self.assertEqual(c.getresponse().status, 411)
+        c.close()
+        self.assertEqual(FakeUpstream.calls, [])
+
+    def test_rejected_body_does_not_poison_reused_connection(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=10)
+        smuggled = b"POST /v2/smuggled HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        for path in ("/admin", "/healthz"):
+            c.request("POST", path, body=smuggled, headers={"Content-Length": str(len(smuggled))})
+            r = c.getresponse(); r.read()
+            c.request("POST", "/v2/scrape", body=b"{}", headers={"Content-Length": "2"})
+            r = c.getresponse(); r.read()
+            self.assertEqual(r.status, 200, path)
+        c.close()
+        self.assertNotIn("/v2/smuggled", [x["path"] for x in FakeUpstream.calls])
 
     def test_upstream_error_passes_through(self):
         code, body = self.req("/v2/paywalled", b"{}")

@@ -29,6 +29,17 @@ MAX_BODY = 4 * 1024 * 1024
 UPSTREAM_TIMEOUT = 180
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow upstream redirects: following would re-send the fleet key to the redirect target (another
+    origin, or a non-API path the path guard never saw). A 3xx is returned to the caller as-is instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 class NodeNames:
     """Tailnet IP -> fleet host name (first DNS label, e.g. h-mini2), refreshed at most every 10 minutes."""
 
@@ -84,6 +95,8 @@ def make_handler(upstream, key, log_path, names):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -93,15 +106,25 @@ def make_handler(upstream, key, log_path, names):
             node = safe_token(names.name(ip))
             path = self.path
             route = safe_token(path.split("?")[0], 120, extra="/")
+            # Early answers leave any request body unread: close the connection so leftover bytes can never be
+            # parsed as the next request on a reused HTTP/1.1 connection.
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                log_line(time.strftime("%F %T"), node, self.command, route, 411, 0, 0)
+                return self._send(411, b'{"error":"fleet-crawl: Content-Length required (no chunked bodies)"}')
             if path.split("?")[0] in ("/healthz", "/fleet/healthz"):
+                if self.headers.get("Content-Length") not in (None, "0"):
+                    self.close_connection = True
                 return self._send(200, json.dumps({"ok": True, "service": "fleet-crawl", "version": VERSION}).encode())
             raw = path.split("?")[0]
             if not path.startswith(ALLOWED_PREFIXES) or ".." in raw or "%2e" in raw.lower() or "\\" in raw:
+                self.close_connection = True
                 log_line(time.strftime("%F %T"), node, self.command, route, 404, 0, 0)
                 return self._send(404, b'{"error":"fleet-crawl: unsupported path"}')
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
+                self.close_connection = True
                 return self._send(400, b'{"error":"fleet-crawl: bad Content-Length"}')
             if n < 0 or n > MAX_BODY:
                 self.close_connection = True
@@ -113,7 +136,7 @@ def make_handler(upstream, key, log_path, names):
             req.add_header("Content-Type", self.headers.get("Content-Type") or "application/json")
             req.add_header("User-Agent", f"fleet-crawl/{VERSION} (node={node})")
             try:
-                with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as r:
+                with _OPENER.open(req, timeout=UPSTREAM_TIMEOUT) as r:
                     code, data, ctype = r.status, r.read(), r.headers.get("Content-Type", "application/json")
             except urllib.error.HTTPError as e:
                 code, data, ctype = e.code, e.read(), e.headers.get("Content-Type", "application/json")
