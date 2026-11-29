@@ -6,7 +6,8 @@ D=$(cd "$(dirname "$0")/.." && pwd); FW="$D/scripts/fleet-watch"; T=$(mktemp -d)
 fail=0; chk() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 pids=""; cleanup() { for p in $pids; do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done; rm -rf "$T"; }; trap cleanup EXIT
 # strip <id> <bash -c script>: start a real "shell" for pane <id>
-strip() { bash -c "$2" >/dev/null 2>&1 & echo $! > "$T/pane.$1.pid"; pids="$pids $!"; sleep 0.5; }
+strip() { mkfifo "$T/fifo.$1"; F="$T/fifo.$1" bash -c "$2" >/dev/null 2>&1 & echo $! > "$T/pane.$1.pid"; pids="$pids $!"; sleep 0.5; }
+IDLE='read x < "$F"'   # a shell waiting at its prompt: blocked on input, no child process
 cat > "$B/herdr" <<EOF
 #!/bin/bash
 [ -f "$T/herdr.fail" ] && exit 1
@@ -18,19 +19,21 @@ case "\$cmd" in
   "pane list") printf '{"result":{"panes":['; s=""; for f in "$T"/pane.*.pid; do [ -f "\$f" ] || continue; i=\${f#$T/pane.}; i=\${i%.pid}; printf '%s{"pane_id":"%s"}' "\$s" "\$i"; s=,; done; printf ']}}';;
   "pane process-info") printf '{"result":{"process_info":{"shell_pid":%s}}}' "\$(cat "$T/pane.\$2.pid")";;
   "pane read") echo "last line of \$1";;
-  "pane close") p=\$(cat "$T/pane.\$1.pid"); rm -f "$T/pane.\$1.pid"; kill \$p 2>/dev/null; echo "\$1" >> "$T/closed";;
+  "pane close") [ -f "$T/close.fail" ] && exit 1; p=\$(cat "$T/pane.\$1.pid"); rm -f "$T/pane.\$1.pid"; kill \$p 2>/dev/null; echo "\$1" >> "$T/closed";;
 esac
 EOF
 cat > "$B/systemctl" <<EOF
 #!/bin/bash
-[ "\$1" = --user ] && { echo not-found; exit 0; }
+[ -f "$T/systemd.down" ] && exit 1
+pre=unit; [ "\$1" = --user ] && { pre=uunit; shift; }
 [ "\$1" = show ] || exit 1
-f="$T/unit.\$2.\$4"; [ -f "$T/unit.\$2.LoadState" ] || { [ "\$4" = LoadState ] && echo not-found; exit 0; }
+f="$T/\$pre.\$2.\$4"; [ -f "$T/\$pre.\$2.LoadState" ] || { [ "\$4" = LoadState ] && echo not-found; exit 0; }
 cat "\$f" 2>/dev/null; exit 0
 EOF
 cat > "$B/journalctl" <<EOF
 #!/bin/bash
-cat "$T/journal" 2>/dev/null
+# only answers for the invocation-id query, so a test fails if fleet-watch reads other runs' logs
+case " \$* " in *"INVOCATION_ID=inv-"*) cat "$T/journal" 2>/dev/null;; esac
 EOF
 chmod +x "$B"/*; export PATH="$B:$PATH" HOME="$T"
 unit() { echo loaded > "$T/unit.$1.LoadState"; echo "$2" > "$T/unit.$1.ActiveState"; echo inv-$1 > "$T/unit.$1.InvocationID"; }
@@ -58,7 +61,7 @@ M="$T/min"; mkdir -p "$M"; for c in bash date sed grep cat sleep; do ln -s "$(co
 out=$(PATH="$M" "$M/bash" "$FW" unit j1 --max 2); rc=$?; chk "unit: no systemd is ERROR 65" '[ $rc = 65 ] && echo "$out" | grep -q "needs systemctl"'
 
 # ── pane ──
-strip a 'sleep 3; exec sleep 600'                    # running job, then back at the prompt
+strip a 'sleep 3; read x < "$F"'                     # running job, then back at the prompt
 out=$("$FW" pane a --close --every 1 --max 15); rc=$?
 chk "pane: busy then idle -> DONE and closed" '[ $rc = 0 ] && echo "$out" | grep -q "^DONE pane a idle" && grep -qx a "$T/closed"'
 echo x > "$T/log"; strip b "tail -f $T/log; :"
@@ -68,9 +71,9 @@ rm -f "$T/closed"; out=$("$FW" pane c --close --every 1 --max 2); rc=$?
 chk "pane: running job times out and is never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
 strip d 'sleep 600 & sleep 600; :'                    # two children (background job + foreground)
 out=$("$FW" pane d --every 1 --max 2); rc=$?; chk "pane: background job counts as busy" '[ $rc = 2 ]'
-strip e 'exec sleep 600'; echo '"hermes"' > "$T/pane.e.agent"
+strip e "$IDLE"; echo '"hermes"' > "$T/pane.e.agent"
 out=$("$FW" pane e --close --every 1 --max 5); chk "pane: agent pane never closed" 'echo "$out" | grep -q "not closed: herdr reports agent=hermes" && [ -f "$T/pane.e.pid" ]'
-strip f 'exec sleep 600'; touch "$T/pane.f.broken"
+strip f "$IDLE"; touch "$T/pane.f.broken"
 out=$("$FW" pane f --close --every 1 --max 5); chk "pane: unknown agent field never closed" 'echo "$out" | grep -q "not closed" && [ -f "$T/pane.f.pid" ]'
 strip g 'sleep 600; :'; ( sleep 1; touch "$T/herdr.fail" ) &
 out=$("$FW" pane g --every 1 --max 30); rc=$?; rm -f "$T/herdr.fail"
@@ -78,4 +81,24 @@ chk "pane: herdr failing is ERROR 3, never DONE" '[ $rc = 3 ] && ! echo "$out" |
 out=$("$FW" pane zz --max 2); rc=$?; chk "pane: unknown pane is ERROR 66" '[ $rc = 66 ]'
 strip h 'sleep 600; :'; ( sleep 1; p=$(cat "$T/pane.h.pid"); rm -f "$T/pane.h.pid"; kill $p ) &
 out=$("$FW" pane h --every 1 --max 10); chk "pane: closed by someone else -> DONE" 'echo "$out" | grep -q "^DONE pane h closed by someone else"'
+strip i 'exec sleep 600'                              # `exec job` replaces the shell: still running
+rm -f "$T/closed"; out=$("$FW" pane i --close --every 1 --max 2); rc=$?
+chk "pane: exec-replaced shell is busy, never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
+strip j "$IDLE"; printf '#!/bin/bash\nexit 3\n' > "$B/pgrep"; chmod +x "$B/pgrep"; rm -f "$T/closed"
+out=$("$FW" pane j --close --every 1 --max 30); rc=$?; rm -f "$B/pgrep"
+chk "pane: pgrep failure is ERROR 3, never closed" '[ $rc = 3 ] && [ ! -f "$T/closed" ]'
+strip k "$IDLE"; touch "$T/close.fail"; out=$("$FW" pane k --close --every 1 --max 5); rc=$?; rm -f "$T/close.fail"
+chk "pane: failed close is ERROR 4 with one final line" '[ $rc = 4 ] && [ $(finals "$out") = 1 ] && ! echo "$out" | grep -q ^DONE'
+strip l "$IDLE"; printf '#!/bin/bash\n[ "$3" = list ] && { echo "{\\"result\\":{\\"panes\\":[42]}}"; exit 0; }\nexit 1\n' > "$T/badherdr"
+# malformed pane list while pane get fails: must be an error, not "closed by someone else"
+mv "$B/herdr" "$B/herdr.real"; cp "$T/badherdr" "$B/herdr"; chmod +x "$B/herdr"; out=$("$FW" pane l --every 1 --max 30 2>&1); rc=$?
+mv "$B/herdr.real" "$B/herdr"; chk "pane: malformed pane list is an error, never DONE" '! echo "$out" | grep -q ^DONE'
+out=$("$FW" done "$T/never" --max 08); rc=$?; chk "usage: leading-zero number rejected" '[ $rc = 64 ]'
+# user-scope unit is watched even when a stale system unit of the same name exists
+unit u1 inactive; echo loaded > "$T/uunit.u1.LoadState"; echo active > "$T/uunit.u1.ActiveState"; echo inv-u1 > "$T/uunit.u1.InvocationID"
+echo success > "$T/uunit.u1.Result"; echo 0 > "$T/uunit.u1.ExecMainStatus"
+( sleep 2; echo inactive > "$T/uunit.u1.ActiveState" ) & s0=$(date +%s); out=$("$FW" unit u1 --every 1 --max 10); e=$(( $(date +%s) - s0 ))
+chk "unit: live user unit wins over stale system unit" 'echo "$out" | grep -q "^DONE unit u1 result=success" && [ $e -ge 2 ]'
+touch "$T/systemd.down"; out=$("$FW" unit u1 --max 2); rc=$?; rm -f "$T/systemd.down"
+chk "unit: systemd not answering is ERROR 3, not not-found" '[ $rc = 3 ]'
 exit $fail

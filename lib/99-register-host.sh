@@ -406,8 +406,8 @@ fi
 if [[ -f "$REPO_ROOT/scripts/fleet-watch" ]]; then
   mkdir -p "$HOME/.local/bin"
   TARGET_LINK="$HOME/.local/bin/fleet-watch"
-  if [[ -e "$TARGET_LINK" && ! -L "$TARGET_LINK" ]]; then
-    warn "fleet-watch: $TARGET_LINK exists and is not our symlink; left untouched"
+  if [[ -e "$TARGET_LINK" || -L "$TARGET_LINK" ]] && [[ "$(readlink "$TARGET_LINK" 2>/dev/null)" != */hermes-host-bootstrap/scripts/fleet-watch ]]; then
+    warn "fleet-watch: $TARGET_LINK exists and isn't a bootstrap fleet-watch link; left untouched"
   else
     ln -sfn "$REPO_ROOT/scripts/fleet-watch" "$TARGET_LINK"
     ok "fleet-watch → $TARGET_LINK"
