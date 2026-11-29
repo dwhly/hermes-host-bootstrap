@@ -7,7 +7,10 @@ fail=0; chk() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; 
 pids=""; cleanup() { for p in $pids; do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done; rm -rf "$T"; }; trap cleanup EXIT
 # strip <id> <bash -c script>: start a real "shell" for pane <id>
 strip() { mkfifo "$T/fifo.$1"; F="$T/fifo.$1" bash -c "$2" >/dev/null 2>&1 & echo $! > "$T/pane.$1.pid"; pids="$pids $!"; sleep 0.5; }
-IDLE='read x < "$F"'   # a shell waiting at its prompt: blocked on input, no child process
+# a shell waiting at its prompt: an interactive `bash` (bare argv) blocked reading its terminal, no child process
+IDLE='exec 3<>"$F"; exec bash -i <&3'
+type_in() { echo "$2" > "$T/fifo.$1"; sleep 0.5; }   # type a command at strip <id>'s prompt
+
 cat > "$B/herdr" <<EOF
 #!/bin/bash
 [ -f "$T/herdr.fail" ] && exit 1
@@ -61,10 +64,10 @@ M="$T/min"; mkdir -p "$M"; for c in bash date sed grep cat sleep; do ln -s "$(co
 out=$(PATH="$M" "$M/bash" "$FW" unit j1 --max 2); rc=$?; chk "unit: no systemd is ERROR 65" '[ $rc = 65 ] && echo "$out" | grep -q "needs systemctl"'
 
 # ── pane ──
-strip a 'sleep 3; read x < "$F"'                     # running job, then back at the prompt
+strip a "$IDLE"; type_in a 'sleep 3'                 # running job, then back at the prompt
 out=$("$FW" pane a --close --every 1 --max 15); rc=$?
 chk "pane: busy then idle -> DONE and closed" '[ $rc = 0 ] && echo "$out" | grep -q "^DONE pane a idle" && grep -qx a "$T/closed"'
-echo x > "$T/log"; strip b "tail -f $T/log; :"
+echo x > "$T/log"; strip b "$IDLE"; type_in b "tail -f $T/log"
 out=$("$FW" pane b --every 1 --max 5); chk "pane: lone tail -f viewer counts as idle" 'echo "$out" | grep -q "^DONE pane b"'
 strip c 'sleep 600; :'                                # a running job (shell has a child)
 rm -f "$T/closed"; out=$("$FW" pane c --close --every 1 --max 2); rc=$?
@@ -89,11 +92,19 @@ out=$("$FW" pane j --close --every 1 --max 30); rc=$?; rm -f "$B/pgrep"
 chk "pane: pgrep failure is ERROR 3, never closed" '[ $rc = 3 ] && [ ! -f "$T/closed" ]'
 strip k "$IDLE"; touch "$T/close.fail"; out=$("$FW" pane k --close --every 1 --max 5); rc=$?; rm -f "$T/close.fail"
 chk "pane: failed close is ERROR 4 with one final line" '[ $rc = 4 ] && [ $(finals "$out") = 1 ] && ! echo "$out" | grep -q ^DONE'
-strip l "$IDLE"; printf '#!/bin/bash\n[ "$3" = list ] && { echo "{\\"result\\":{\\"panes\\":[42]}}"; exit 0; }\nexit 1\n' > "$T/badherdr"
+strip l "$IDLE"; printf '#!/bin/bash\n[ "$4" = list ] && { echo "{\\"result\\":{\\"panes\\":[]}} BROKEN"; exit 0; }\nexit 1\n' > "$T/badherdr"
 # malformed pane list while pane get fails: must be an error, not "closed by someone else"
 mv "$B/herdr" "$B/herdr.real"; cp "$T/badherdr" "$B/herdr"; chmod +x "$B/herdr"; out=$("$FW" pane l --every 1 --max 30 2>&1); rc=$?
 mv "$B/herdr.real" "$B/herdr"; chk "pane: malformed pane list is an error, never DONE" '! echo "$out" | grep -q ^DONE'
 out=$("$FW" done "$T/never" --max 08); rc=$?; chk "usage: leading-zero number rejected" '[ $rc = 64 ]'
+out=$("$FW" done "$T/never" --max 9223372036854775808); rc=$?; chk "usage: overflowing number rejected" '[ $rc = 64 ]'
+strip m 'exec bash -c "while :; do :; done"'           # exec into a busy non-interactive shell
+rm -f "$T/closed"; out=$("$FW" pane m --close --every 1 --max 2); rc=$?
+chk "pane: exec'd bash -c loop is busy, never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
+printf '#!/bin/bash\n[ "$1" = --user ] && exit 1\necho not-found\n' > "$B/systemctl.part"; cp "$B/systemctl" "$T/sc.save"; cp "$B/systemctl.part" "$B/systemctl"
+out=$("$FW" unit ghost --max 2); rc=$?; cp "$T/sc.save" "$B/systemctl"
+chk "unit: not found while one manager is silent is ERROR 3" '[ $rc = 3 ]'
+
 # user-scope unit is watched even when a stale system unit of the same name exists
 unit u1 inactive; echo loaded > "$T/uunit.u1.LoadState"; echo active > "$T/uunit.u1.ActiveState"; echo inv-u1 > "$T/uunit.u1.InvocationID"
 echo success > "$T/uunit.u1.Result"; echo 0 > "$T/uunit.u1.ExecMainStatus"

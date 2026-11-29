@@ -23,7 +23,7 @@ close=0 every=20 max=86400
 while [ $# -gt 0 ]; do
   case "$1" in
     --close) close=1;;
-    --every|--max) { [ $# -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]*$ ]]; } || usage
+    --every|--max) { [ $# -ge 2 ] && [[ "$2" =~ ^[1-9][0-9]{0,8}$ ]]; } || usage
                    if [ "$1" = --every ]; then every=$2; else max=$2; fi; shift;;
     *) usage;;
   esac; shift
@@ -34,7 +34,7 @@ TOBIN=$(command -v timeout || command -v gtimeout || true)
 to() {  # run a probe, killed after 30 s (stock macOS has no timeout(1), so fall back to a watchdog)
   if [ -n "$TOBIN" ]; then "$TOBIN" 30 "$@"; return; fi
   "$@" & local p=$! w rc
-  ( sleep 30; kill -TERM $p 2>/dev/null ) >/dev/null 2>&1 & w=$!
+  ( sleep 30; kill -TERM $p 2>/dev/null; sleep 5; kill -KILL $p 2>/dev/null ) >/dev/null 2>&1 & w=$!
   wait $p; rc=$?; kill $w 2>/dev/null; wait $w 2>/dev/null; return $rc
 }
 TO=to
@@ -44,9 +44,9 @@ start=$(date +%s); errs=0; scope=""; inv=""
 # ── unit ──────────────────────────────────────────────────────────────────────────────────────
 sc() { to systemctl $scope show "$target" -p "$1" --value 2>/dev/null; }
 unit_init() {
-  need systemctl; local s lst act answered=0 found=""
+  need systemctl; local s lst act answered=0 silent=0 found=""
   for s in "" "--user"; do
-    lst=$(to systemctl $s show "$target" -p LoadState --value 2>/dev/null) || continue
+    lst=$(to systemctl $s show "$target" -p LoadState --value 2>/dev/null) || { silent=1; continue; }
     answered=1; [ "$lst" = loaded ] || continue
     act=$(to systemctl $s show "$target" -p ActiveState --value 2>/dev/null)
     # prefer the scope where the unit is actually running (a stale system unit must not mask a live user unit)
@@ -54,6 +54,7 @@ unit_init() {
     [ -z "$found" ] && { found=y; scope=$s; }
   done
   [ $answered = 1 ] || { echo "ERROR unit $target: systemd is not answering (system and user managers)"; exit 3; }
+  [ -n "$found" ] || [ $silent = 0 ] || { echo "ERROR unit $target: not found, and one systemd manager is not answering"; exit 3; }
   [ -n "$found" ] || { echo "ERROR unit $target not found (system or user); start fleet-watch in the same step as the job"; exit 66; }
   inv=$(sc InvocationID)
 }
@@ -83,9 +84,9 @@ pane_exists() {  # 0 exists, 1 gone, 2 cannot tell
   local list r
   $H pane get "$target" >/dev/null 2>&1 && return 0
   list=$($H pane list 2>/dev/null) || return 2
-  r=$(echo "$list" | jq -r --arg p "$target" '.result.panes
+  r=$(printf '%s' "$list" | jq -r --arg p "$target" '.result.panes
       | if type == "array" and all(.[]; type == "object" and (.pane_id | type) == "string")
-        then (if any(.[]; .pane_id == $p) then "present" else "absent" end) else "bad" end' 2>/dev/null)
+        then (if any(.[]; .pane_id == $p) then "present" else "absent" end) else "bad" end' 2>/dev/null) || return 2
   [ "$r" = absent ] && return 1
   return 2
 }
@@ -94,18 +95,21 @@ pane_state() {  # idle | busy | error. Judged from the shell's own children, so 
   j=$($H pane process-info --pane "$target" 2>/dev/null) || { echo error; return; }
   sp=$(echo "$j" | jq -er '.result.process_info.shell_pid' 2>/dev/null) || { echo error; return; }
   [[ "$sp" =~ ^[0-9]+$ ]] || { echo error; return; }
-  sh=$(ps -o comm= -p "$sp" 2>/dev/null) || { echo error; return; }
+  sh=$(to ps -o comm= -p "$sp" 2>/dev/null) || { echo error; return; }
   sh=${sh##*/}; sh=${sh#-}
   # the pane's process must still be a shell: `exec <job>` replaces it, and that job has no children
   case "$sh" in sh|bash|zsh|dash|fish|ksh) ;; *) echo busy; return;; esac
-  kids=$(pgrep -P "$sp" 2>/dev/null); rc=$?
+  # ...and an interactive one at its prompt: bare argv (`zsh`, `-zsh`, `bash -l`), never `bash -c …` or a script
+  args=$(to ps -o args= -p "$sp" 2>/dev/null) || { echo error; return; }
+  [[ "$args" =~ ^-?[^\ ]*/?(sh|bash|zsh|dash|fish|ksh)(\ (-l|-i|--login|-il|-li))*$ ]] || { echo busy; return; }
+  kids=$(to pgrep -P "$sp" 2>/dev/null); rc=$?
   [ $rc = 1 ] && { echo idle; return; }      # 1 = no children; anything but 0 or 1 is an error
   [ $rc = 0 ] && [ -n "$kids" ] || { echo error; return; }
   # exactly one child that is `tail -f <file>` with no children of its own = a finished log viewer
   [ "$(echo "$kids" | wc -l | tr -d ' ')" = 1 ] || { echo busy; return; }
-  args=$(ps -o args= -p "$kids" 2>/dev/null)
+  args=$(to ps -o args= -p "$kids" 2>/dev/null) || { echo error; return; }
   [[ "$args" =~ ^(/usr)?(/bin/)?tail\ (-F|-f|--follow)\ [^\ ]+$ ]] || { echo busy; return; }
-  pgrep -P "$kids" >/dev/null 2>&1; rc=$?
+  to pgrep -P "$kids" >/dev/null 2>&1; rc=$?
   case $rc in 1) echo idle;; 0) echo busy;; *) echo error;; esac
 }
 pane_agent() {  # "none" only when herdr positively reports agent=null
@@ -134,15 +138,18 @@ pane_summary() {
   if $H pane close "$target" >/dev/null 2>&1; then echo "  closed strip $target"; else closefail=1; fi
 }
 
-pid_probe() {  # ps exits 1 with no output when the pid is gone; anything else is an error, never "finished"
-  local out rc; out=$(ps -o pid= -p "$target" 2>/dev/null); rc=$?
-  if [ $rc = 0 ] && [ -n "$out" ]; then echo running; elif [ $rc = 1 ] && [ -z "$out" ]; then echo finished; else echo error; fi
+pid_probe() {  # finished only on "No such process"; a permission error means it is alive; anything else = error
+  local err
+  err=$( { kill -0 "$target"; } 2>&1 ) && { echo running; return; }
+  case "$err" in *"o such process"*) echo finished;; *"ot permitted"*) echo running;; *) echo error;; esac
 }
 case "$kind" in
   unit) unit_init;;
   pane) pane_init;;
   done) ;;
-  pid)  [[ "$target" =~ ^[0-9]+$ ]] && [ "$(pid_probe)" = running ] || { echo "ERROR pid $target is not a running process"; exit 66; };;
+  pid)  [[ "$target" =~ ^[0-9]{1,9}$ ]] || usage
+        case "$(pid_probe)" in running) ;; finished) echo "ERROR pid $target is not a running process"; exit 66;;
+          *) echo "ERROR pid $target: cannot check the process"; exit 3;; esac;;
   *) usage;;
 esac
 probe() { case "$kind" in
