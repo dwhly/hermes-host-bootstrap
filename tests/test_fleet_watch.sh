@@ -1,52 +1,81 @@
 #!/bin/bash
-# Tests for scripts/fleet-watch with fake herdr/systemctl/journalctl (Linux + macOS bash 3.2).
+# Tests for scripts/fleet-watch. Fake herdr/systemctl/journalctl; REAL shell processes stand in for strips,
+# because idle detection reads the shell's children. Runs on Linux and macOS bash 3.2.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); FW="$D/scripts/fleet-watch"; T=$(mktemp -d); B="$T/bin"; mkdir -p "$B"
 fail=0; chk() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
-# fake herdr: pane state from files $T/pane.<id>.fg (foreground cmdlines) and $T/pane.<id>.agent
+pids=""; cleanup() { for p in $pids; do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done; rm -rf "$T"; }; trap cleanup EXIT
+# strip <id> <bash -c script>: start a real "shell" for pane <id>
+strip() { bash -c "$2" >/dev/null 2>&1 & echo $! > "$T/pane.$1.pid"; pids="$pids $!"; sleep 0.5; }
 cat > "$B/herdr" <<EOF
 #!/bin/bash
+[ -f "$T/herdr.fail" ] && exit 1
 shift 2; cmd="\$1 \$2"; shift 2
 case "\$cmd" in
-  "pane get") [ -f "$T/pane.\$1.fg" ] || exit 1; a=\$(cat "$T/pane.\$1.agent" 2>/dev/null); printf '{"result":{"pane":{"agent":%s}}}' "\${a:-null}";;
-  "pane process-info") f="$T/pane.\$2.fg"; jq -Rn '[inputs|{cmdline:.}] | {result:{process_info:{foreground_processes:.}}}' < "\$f";;
+  "pane get") f="$T/pane.\$1.pid"; [ -f "\$f" ] || exit 1
+              if [ -f "$T/pane.\$1.broken" ]; then echo '{"result":{}}'; exit 0; fi
+              a=\$(cat "$T/pane.\$1.agent" 2>/dev/null); printf '{"result":{"pane":{"pane_id":"%s","agent":%s}}}' "\$1" "\${a:-null}";;
+  "pane list") printf '{"result":{"panes":['; s=""; for f in "$T"/pane.*.pid; do [ -f "\$f" ] || continue; i=\${f#$T/pane.}; i=\${i%.pid}; printf '%s{"pane_id":"%s"}' "\$s" "\$i"; s=,; done; printf ']}}';;
+  "pane process-info") printf '{"result":{"process_info":{"shell_pid":%s}}}' "\$(cat "$T/pane.\$2.pid")";;
   "pane read") echo "last line of \$1";;
-  "pane close") rm -f "$T/pane.\$1.fg"; echo closed >> "$T/closed";;
+  "pane close") p=\$(cat "$T/pane.\$1.pid"); rm -f "$T/pane.\$1.pid"; kill \$p 2>/dev/null; echo "\$1" >> "$T/closed";;
 esac
 EOF
 cat > "$B/systemctl" <<EOF
 #!/bin/bash
-[ "\$1" = --user ] && { echo inactive; exit 3; }
-case "\$1" in is-active) cat "$T/unit.state" 2>/dev/null || echo inactive;;
-  show) case "\$4" in Result) echo exit-code;; ExecMainStatus) echo 3;; LoadState) echo loaded;; esac;; esac
+[ "\$1" = --user ] && { echo not-found; exit 0; }
+[ "\$1" = show ] || exit 1
+f="$T/unit.\$2.\$4"; [ -f "$T/unit.\$2.LoadState" ] || { [ "\$4" = LoadState ] && echo not-found; exit 0; }
+cat "\$f" 2>/dev/null; exit 0
 EOF
-printf '#!/bin/bash\necho "job log line"\n' > "$B/journalctl"; chmod +x "$B"/*
-export PATH="$B:$PATH" HOME="$T"
-# done
-( sleep 2; touch "$T/x.done" ) & out=$("$FW" done "$T/x.done" --every 1 --max 10); chk "done: waits then reports" 'echo "$out" | grep -q "^DONE done"'
-# pid
-sleep 2 & p=$!; out=$("$FW" pid $p --every 1 --max 10); chk "pid: reports exit" 'echo "$out" | grep -q "^DONE pid $p"'
-# timeout
-out=$("$FW" done "$T/never" --every 1 --max 2); rc=$?; chk "timeout: exit 2 + TIMEOUT" '[ $rc = 2 ] && echo "$out" | grep -q ^TIMEOUT'
-# unit
-echo active > "$T/unit.state"; ( sleep 2; echo failed > "$T/unit.state" ) & out=$("$FW" unit job1 --every 1 --max 10)
-chk "unit: result + exit code" 'echo "$out" | grep -q "^DONE unit job1 result=exit-code exit=3"'
-chk "unit: journal tail shown" 'echo "$out" | grep -q "job log line"'
-# pane: busy -> shell, closed
-printf 'codex exec foo\n' > "$T/pane.w1:p1.fg"; ( sleep 2; printf '/usr/bin/zsh\n' > "$T/pane.w1:p1.fg" ) &
-out=$("$FW" pane w1:p1 --close --every 1 --max 10); chk "pane: busy then idle" 'echo "$out" | grep -q "^DONE pane w1:p1"'
-chk "pane: closed after idle" 'grep -q closed "$T/closed" 2>/dev/null'
-# pane: tail -f counts as idle
-printf 'tail -f /x/review.log\n' > "$T/pane.w1:p2.fg"; out=$("$FW" pane w1:p2 --every 1 --max 5); chk "pane: tail -f viewer is idle" 'echo "$out" | grep -q ^DONE'
-# pane: still busy -> timeout, not closed
-rm -f "$T/closed"; printf 'bash run.sh\nsleep 10\n' > "$T/pane.w1:p3.fg"; out=$("$FW" pane w1:p3 --close --every 1 --max 2); rc=$?
-chk "pane: busy pane times out" '[ $rc = 2 ]'; chk "pane: busy pane never closed" '[ ! -f "$T/closed" ]'
-# pane: agent pane never closed
-printf '/bin/zsh\n' > "$T/pane.w1:p4.fg"; echo '"hermes"' > "$T/pane.w1:p4.agent"; out=$("$FW" pane w1:p4 --close --every 1 --max 5)
-chk "pane: agent pane not closed" 'echo "$out" | grep -q "not closed" && [ -f "$T/pane.w1:p4.fg" ]'
-# pane: unknown pane is an error, not a false DONE
-out=$("$FW" pane w9:p9 --every 1 --max 2); rc=$?; chk "pane: unknown pane errors" '[ $rc = 66 ]'
-# unit without systemd
-M="$T/min"; mkdir -p "$M"; for c in bash date sed grep cat sleep dirname; do ln -s "$(command -v $c)" "$M/$c"; done
-out=$(PATH="$M" "$M/bash" "$FW" unit job1 --max 2); rc=$?; chk "unit: no systemd is a clear error" '[ $rc = 65 ] && echo "$out" | grep -q "needs systemctl"'
-rm -rf "$T"; exit $fail
+cat > "$B/journalctl" <<EOF
+#!/bin/bash
+cat "$T/journal" 2>/dev/null
+EOF
+chmod +x "$B"/*; export PATH="$B:$PATH" HOME="$T"
+unit() { echo loaded > "$T/unit.$1.LoadState"; echo "$2" > "$T/unit.$1.ActiveState"; echo inv-$1 > "$T/unit.$1.InvocationID"; }
+finals() { echo "$1" | grep -cE '^(DONE|TIMEOUT|ERROR) '; }
+
+# ── done / pid / options ──
+( sleep 2; touch "$T/x.done" ) & out=$("$FW" done "$T/x.done" --every 1 --max 10); rc=$?
+chk "done: waits, DONE, exit 0, one final line" '[ $rc = 0 ] && echo "$out" | grep -q "^DONE done" && [ $(finals "$out") = 1 ]'
+sleep 2 & p=$!; out=$("$FW" pid $p --every 1 --max 10); chk "pid: DONE when it exits" 'echo "$out" | grep -q "^DONE pid $p"'
+out=$("$FW" pid 999999 --max 2); rc=$?; chk "pid: not running is ERROR 66" '[ $rc = 66 ] && echo "$out" | grep -q ^ERROR'
+s=$(date +%s); out=$("$FW" done "$T/never" --every 5 --max 1); rc=$?; e=$(( $(date +%s) - s ))
+chk "timeout: honours --max under a longer --every" '[ $rc = 2 ] && [ $e -le 2 ] && echo "$out" | grep -q ^TIMEOUT'
+out=$("$FW" done "$T/x" --every); rc=$?; chk "usage: missing value is ERROR 64" '[ $rc = 64 ] && echo "$out" | grep -q ^ERROR'
+out=$("$FW" done "$T/x" --close); rc=$?; chk "usage: --close only for pane" '[ $rc = 64 ]'
+
+# ── unit ──
+unit j1 active; echo exit-code > "$T/unit.j1.Result"; echo 3 > "$T/unit.j1.ExecMainStatus"; echo "job log line" > "$T/journal"
+( sleep 2; echo failed > "$T/unit.j1.ActiveState" ) & out=$("$FW" unit j1 --every 1 --max 10)
+chk "unit: failed -> result + exit code + log" 'echo "$out" | grep -q "^DONE unit j1 result=exit-code exit=3" && echo "$out" | grep -q "job log line"'
+unit j2 deactivating; out=$("$FW" unit j2 --every 1 --max 2); rc=$?; chk "unit: deactivating keeps waiting" '[ $rc = 2 ]'
+unit j3 active; ( sleep 2; rm -f "$T"/unit.j3.*; echo "j3.service: Deactivated successfully." > "$T/journal" ) &
+out=$("$FW" unit j3 --every 1 --max 10); chk "unit: collected transient -> success from its own run" 'echo "$out" | grep -q "^DONE unit j3 result=success exit=0"'
+out=$("$FW" unit nope --max 2); rc=$?; chk "unit: unknown unit is ERROR 66 (never DONE)" '[ $rc = 66 ]'
+M="$T/min"; mkdir -p "$M"; for c in bash date sed grep cat sleep; do ln -s "$(command -v $c)" "$M/$c"; done
+out=$(PATH="$M" "$M/bash" "$FW" unit j1 --max 2); rc=$?; chk "unit: no systemd is ERROR 65" '[ $rc = 65 ] && echo "$out" | grep -q "needs systemctl"'
+
+# ── pane ──
+strip a 'sleep 3; exec sleep 600'                    # running job, then back at the prompt
+out=$("$FW" pane a --close --every 1 --max 15); rc=$?
+chk "pane: busy then idle -> DONE and closed" '[ $rc = 0 ] && echo "$out" | grep -q "^DONE pane a idle" && grep -qx a "$T/closed"'
+echo x > "$T/log"; strip b "tail -f $T/log; :"
+out=$("$FW" pane b --every 1 --max 5); chk "pane: lone tail -f viewer counts as idle" 'echo "$out" | grep -q "^DONE pane b"'
+strip c 'sleep 600; :'                                # a running job (shell has a child)
+rm -f "$T/closed"; out=$("$FW" pane c --close --every 1 --max 2); rc=$?
+chk "pane: running job times out and is never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
+strip d 'sleep 600 & sleep 600; :'                    # two children (background job + foreground)
+out=$("$FW" pane d --every 1 --max 2); rc=$?; chk "pane: background job counts as busy" '[ $rc = 2 ]'
+strip e 'exec sleep 600'; echo '"hermes"' > "$T/pane.e.agent"
+out=$("$FW" pane e --close --every 1 --max 5); chk "pane: agent pane never closed" 'echo "$out" | grep -q "not closed: herdr reports agent=hermes" && [ -f "$T/pane.e.pid" ]'
+strip f 'exec sleep 600'; touch "$T/pane.f.broken"
+out=$("$FW" pane f --close --every 1 --max 5); chk "pane: unknown agent field never closed" 'echo "$out" | grep -q "not closed" && [ -f "$T/pane.f.pid" ]'
+strip g 'sleep 600; :'; ( sleep 1; touch "$T/herdr.fail" ) &
+out=$("$FW" pane g --every 1 --max 30); rc=$?; rm -f "$T/herdr.fail"
+chk "pane: herdr failing is ERROR 3, never DONE" '[ $rc = 3 ] && ! echo "$out" | grep -q ^DONE'
+out=$("$FW" pane zz --max 2); rc=$?; chk "pane: unknown pane is ERROR 66" '[ $rc = 66 ]'
+strip h 'sleep 600; :'; ( sleep 1; p=$(cat "$T/pane.h.pid"); rm -f "$T/pane.h.pid"; kill $p ) &
+out=$("$FW" pane h --every 1 --max 10); chk "pane: closed by someone else -> DONE" 'echo "$out" | grep -q "^DONE pane h closed by someone else"'
+exit $fail

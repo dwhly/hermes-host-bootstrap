@@ -406,9 +406,12 @@ fi
 if [[ -f "$REPO_ROOT/scripts/fleet-watch" ]]; then
   mkdir -p "$HOME/.local/bin"
   TARGET_LINK="$HOME/.local/bin/fleet-watch"
-  rm -f "$TARGET_LINK"
-  ln -s "$REPO_ROOT/scripts/fleet-watch" "$TARGET_LINK"
-  ok "fleet-watch → $TARGET_LINK"
+  if [[ -e "$TARGET_LINK" && ! -L "$TARGET_LINK" ]]; then
+    warn "fleet-watch: $TARGET_LINK exists and is not our symlink; left untouched"
+  else
+    ln -sfn "$REPO_ROOT/scripts/fleet-watch" "$TARGET_LINK"
+    ok "fleet-watch → $TARGET_LINK"
+  fi
 fi
 
 # ── Install hermes-mesh-check on PATH ──────────────────────────────────

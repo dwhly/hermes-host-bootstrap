@@ -1,66 +1,143 @@
 #!/bin/bash
-# fleet-watch — wait for a job started OUTSIDE Hermes to finish, print one DONE line, exit 0.
-# Run it as a Hermes background command with notify, so Hermes's built-in wake-up tells the chat:
+# fleet-watch — wait for ONE job started outside the agent to finish, then print its result and exit.
+# Run it as an agent background process with notify, so the chat is woken when the job ends:
 #   terminal(command="fleet-watch unit d1-suite", background=true, notify=true)
 # Targets:
-#   unit <systemd-unit>        finished when the unit is no longer active/activating (Linux only)
-#   pane <herdr-pane> [--close] finished when the pane runs only a shell (or only `tail -f`);
-#                              --close then closes the strip (never closes a Hermes agent pane)
-#   done <file>                finished when the file exists
-#   pid <pid>                  finished when the process is gone
-# Options: --every <sec> (poll, default 20)  --max <sec> (give up, default 86400; prints TIMEOUT, exit 2)
+#   unit <systemd-unit>          ends when the unit leaves active/activating/deactivating/reloading (Linux)
+#   pane <herdr-pane> [--close]  ends when the strip's shell is back at its prompt (no child process, or only
+#                                a `tail -f` viewer); --close then closes it. Agent panes are never closed.
+#   done <file>                  ends when the file exists
+#   pid <pid>                    ends when the process exits
+# Options: --every <sec> poll interval (default 20)   --max <sec> give up after (default 86400)
+# Output: result lines, then exactly one final status line, matching the exit code:
+#   DONE … (0)  TIMEOUT … (2)  ERROR … (3 probe failures, 4 close failed, 64 usage, 65 missing tool, 66 not found)
 set -u
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-usage() { sed -n 2,13p "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+usage() { echo "ERROR usage: fleet-watch unit|pane|done|pid <target> [--close] [--every N] [--max N]"; exit 64; }
 [ $# -ge 2 ] || usage
 kind=$1 target=$2; shift 2
 close=0 every=20 max=86400
-while [ $# -gt 0 ]; do case "$1" in
-  --close) close=1;; --every) every=$2; shift;; --max) max=$2; shift;; *) usage;; esac; shift; done
-H="herdr --session ${HERDR_SESSION:-ws}"
-need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR fleet-watch $kind needs $1, which is not installed here"; exit 65; }; }
-case "$kind" in
-  unit) need systemctl;;   # macOS has no systemd: watch the job's pid or a .done file instead
-  pane) need herdr; need jq; $H pane get "$target" >/dev/null 2>&1 || { echo "ERROR no herdr pane $target in session ${HERDR_SESSION:-ws}"; exit 66; };;
-  done|pid) ;;
-  *) usage;;
-esac
-start=$(date +%s)
-
-pane_fg() { $H pane process-info --pane "$target" 2>/dev/null | jq -r '.result.process_info.foreground_processes[]?.cmdline' 2>/dev/null; }
-finished() {
-  case "$kind" in
-    unit) s=$(systemctl is-active "$target" 2>/dev/null); u=$(systemctl --user is-active "$target" 2>/dev/null)
-          case "$u" in active|activating|reloading) s=$u;; esac
-          [ "$s" != active ] && [ "$s" != activating ] && [ "$s" != reloading ];;
-    done) [ -e "$target" ];;
-    pid)  ! kill -0 "$target" 2>/dev/null;;
-    pane) $H pane get "$target" >/dev/null 2>&1 || return 0          # pane gone = finished
-          fg=$(pane_fg); [ -n "$fg" ] || return 1
-          ! echo "$fg" | grep -vqE '^(-?(/usr)?/bin/)?(ba|z|da|fi)?sh( |$)|^-?(ba|z)sh$|^tail -f ';;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --close) close=1;;
+    --every|--max) { [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ]; } || usage
+                   if [ "$1" = --every ]; then every=$2; else max=$2; fi; shift;;
     *) usage;;
+  esac; shift
+done
+[ $close = 1 ] && [ "$kind" != pane ] && usage
+need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR fleet-watch $kind needs $1, which is not installed here"; exit 65; }; }
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 30"
+[ -z "$TO" ] && command -v gtimeout >/dev/null 2>&1 && TO="gtimeout 30"
+H="$TO herdr --session ${HERDR_SESSION:-ws}"
+start=$(date +%s); errs=0; scope=""; inv=""
+
+# ── unit ──────────────────────────────────────────────────────────────────────────────────────
+sc() { $TO systemctl $scope show "$target" -p "$1" --value 2>/dev/null; }
+unit_init() {
+  need systemctl; local s lst=""
+  for s in "" "--user"; do
+    lst=$($TO systemctl $s show "$target" -p LoadState --value 2>/dev/null) || continue
+    [ "$lst" = loaded ] && { scope=$s; break; }
+  done
+  [ "$lst" = loaded ] || { echo "ERROR unit $target not found (system or user); start fleet-watch in the same step as the job"; exit 66; }
+  inv=$(sc InvocationID)
+}
+unit_probe() {
+  local st; st=$(sc ActiveState)
+  case "$st" in
+    active|activating|deactivating|reloading|refreshing) echo running;;
+    inactive|failed) echo finished;;
+    *) [ "$(sc LoadState)" = not-found ] && echo finished || echo error;;   # collected transient = ended
   esac
 }
-until finished; do
-  [ $(( $(date +%s) - start )) -ge "$max" ] && { echo "TIMEOUT $kind $target after ${max}s"; exit 2; }
-  sleep "$every"
-done
-el=$(( $(date +%s) - start ))
+jr() { if [ -n "$inv" ]; then $TO journalctl $scope --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null
+       else $TO journalctl $scope -u "$target" --no-pager -o cat -n 20 2>/dev/null; fi; }
+unit_summary() {
+  local r c
+  if [ "$(sc LoadState)" = not-found ]; then
+    # collected transient unit: judge THIS run only, by its invocation id
+    if jr | grep -q "Deactivated successfully"; then r=success; c=0; else r=unknown; c=-; fi
+  else r=$(sc Result); c=$(sc ExecMainStatus); fi
+  final="DONE unit $target result=${r:-?} exit=${c:-?}"
+  jr | grep -vE '^[[:space:]]*$' | tail -4 | cut -c1-200 | sed 's/^/  /'
+}
+
+# ── pane ──────────────────────────────────────────────────────────────────────────────────────
+pane_exists() {  # 0 exists, 1 gone, 2 cannot tell
+  local list
+  $H pane get "$target" >/dev/null 2>&1 && return 0
+  list=$($H pane list 2>/dev/null) || return 2
+  echo "$list" | jq -e '.result.panes | type == "array"' >/dev/null 2>&1 || return 2
+  echo "$list" | jq -e --arg p "$target" '.result.panes | any(.pane_id == $p)' >/dev/null 2>&1 && return 2
+  return 1
+}
+pane_state() {  # idle | busy | error. Judged from the shell's own children, so background jobs count as busy.
+  local j sp kids args
+  j=$($H pane process-info --pane "$target" 2>/dev/null) || { echo error; return; }
+  sp=$(echo "$j" | jq -er '.result.process_info.shell_pid' 2>/dev/null) || { echo error; return; }
+  { [[ "$sp" =~ ^[0-9]+$ ]] && ps -p "$sp" >/dev/null 2>&1; } || { echo error; return; }
+  kids=$(pgrep -P "$sp" 2>/dev/null)
+  [ -z "$kids" ] && { echo idle; return; }
+  # exactly one child that is `tail -f <file>` with no children of its own = a finished log viewer
+  [ "$(echo "$kids" | wc -l | tr -d ' ')" = 1 ] || { echo busy; return; }
+  args=$(ps -o args= -p "$kids" 2>/dev/null)
+  if [[ "$args" =~ ^(/usr)?(/bin/)?tail\ (-F|-f|--follow)\ [^\ ]+$ ]] && [ -z "$(pgrep -P "$kids" 2>/dev/null)" ]; then
+    echo idle; else echo busy; fi
+}
+pane_agent() {  # "none" only when herdr positively reports agent=null
+  $H pane get "$target" 2>/dev/null \
+    | jq -er '.result.pane | if has("agent") and .agent == null then "none" else (.agent // "unknown" | tostring) end' 2>/dev/null \
+    || echo unknown
+}
+pane_init() {
+  need herdr; need jq; need pgrep; pane_exists
+  [ $? = 0 ] || { echo "ERROR no herdr pane $target in session ${HERDR_SESSION:-ws}"; exit 66; }
+}
+pane_probe() {
+  pane_exists; case $? in 1) echo finished; return;; 2) echo error; return;; esac
+  case "$(pane_state)" in idle) echo finished;; busy) echo running;; *) echo error;; esac
+}
+pane_summary() {
+  local a
+  final="DONE pane $target idle"
+  pane_exists; [ $? = 1 ] && { final="DONE pane $target closed by someone else"; return; }
+  $H pane read "$target" --lines 30 2>/dev/null | grep -vE '^[[:space:]]*$' | tail -4 | cut -c1-200 | sed 's/^/  /'
+  [ $close = 1 ] || return
+  a=$(pane_agent)
+  [ "$a" = none ] || { echo "  not closed: herdr reports agent=$a"; return; }
+  # re-check just before closing; herdr has no conditional close, so this narrows (not removes) the race
+  [ "$(pane_state)" = idle ] || { echo "  not closed: a job is running in it again"; return; }
+  if $H pane close "$target" >/dev/null 2>&1; then echo "  closed strip $target"; else closefail=1; fi
+}
+
 case "$kind" in
-  unit) r=$(systemctl show "$target" -p Result --value 2>/dev/null); c=$(systemctl show "$target" -p ExecMainStatus --value 2>/dev/null)
-        if [ "$(systemctl show "$target" -p LoadState --value 2>/dev/null)" = not-found ]; then
-          # transient units (systemd-run) are removed as soon as they succeed; the journal still says how it ended
-          if journalctl -u "$target" --no-pager -n 3 -o cat 2>/dev/null | grep -q "Deactivated successfully"; then r=success; c=0
-          else r=not-found; c=-; fi
-        fi
-        echo "DONE unit $target result=${r:-?} exit=${c:-?} after ${el}s"
-        journalctl -u "$target" --no-pager -n 4 -o cat 2>/dev/null | cut -c1-200 | sed 's/^/  /';;
-  pane) echo "DONE pane $target idle after ${el}s"
-        $H pane read "$target" --lines 30 2>/dev/null | grep -vE '^\s*$' | tail -4 | cut -c1-200 | sed 's/^/  /'
-        if [ $close = 1 ]; then
-          a=$($H pane get "$target" 2>/dev/null | jq -r '.result.pane.agent // empty')
-          if [ -z "$a" ]; then $H pane close "$target" >/dev/null 2>&1 && echo "  closed strip $target"
-          else echo "  not closed: $target is a $a agent pane"; fi
-        fi;;
-  *) echo "DONE $kind $target after ${el}s";;
+  unit) unit_init;;
+  pane) pane_init;;
+  done) ;;
+  pid)  { [[ "$target" =~ ^[0-9]+$ ]] && ps -p "$target" >/dev/null 2>&1; } || { echo "ERROR pid $target is not a running process"; exit 66; };;
+  *) usage;;
 esac
+probe() { case "$kind" in
+  unit) unit_probe;; pane) pane_probe;;
+  done) [ -e "$target" ] && echo finished || echo running;;
+  pid)  ps -p "$target" >/dev/null 2>&1 && echo running || echo finished;;
+esac; }
+
+while :; do
+  p=$(probe)
+  [ "$p" = finished ] && break
+  if [ "$p" = error ]; then
+    errs=$((errs+1))
+    [ $errs -ge 5 ] && { echo "ERROR $kind $target: 5 probe failures in a row (herdr or systemd not answering)"; exit 3; }
+  else errs=0; fi
+  left=$(( start + max - $(date +%s) ))
+  [ $left -le 0 ] && { echo "TIMEOUT $kind $target after ${max}s"; exit 2; }
+  sleep $(( every < left ? every : left ))
+done
+
+el=$(( $(date +%s) - start )); closefail=0; final="DONE $kind $target"
+case "$kind" in unit) unit_summary;; pane) pane_summary;; esac
+[ $closefail = 1 ] && { echo "ERROR pane $target finished but closing the strip failed, after ${el}s"; exit 4; }
+echo "$final after ${el}s"
+exit 0
