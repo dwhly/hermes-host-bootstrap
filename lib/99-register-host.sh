@@ -399,6 +399,18 @@ if [[ -f "$REPO_ROOT/scripts/hermes-workspace" ]]; then
   ok "hermes-workspace → $TARGET_LINK"
 fi
 
+# ── Install fleet-watch on PATH ─────────────────────────────────────────
+# One watcher per job started outside Hermes (systemd unit, herdr strip, .done
+# file, pid). Run as a Hermes background process with notify so the chat wakes
+# when the job ends. Rule: skill visible-agent-worker-panes ("DEFAULT").
+if [[ -f "$REPO_ROOT/scripts/fleet-watch" ]]; then
+  mkdir -p "$HOME/.local/bin"
+  TARGET_LINK="$HOME/.local/bin/fleet-watch"
+  rm -f "$TARGET_LINK"
+  ln -s "$REPO_ROOT/scripts/fleet-watch" "$TARGET_LINK"
+  ok "fleet-watch → $TARGET_LINK"
+fi
+
 # ── Install hermes-mesh-check on PATH ──────────────────────────────────
 # Read-only fleet SSH reachability check (this node → every registry host),
 # with a reason per failure. Pair with hmw failure explanations.
