@@ -40,3 +40,29 @@ Evidence on h-mini: `~/hermes-backups/` (pre-upgrade backup `pre-v023-home/`, `s
 - First v0.23 launch shows a telemetry prompt; default "No thanks" (`shared_metrics.enabled: false`).
 - Installer warns 12 non-default profiles are not served by the gateway (shared TELEGRAM_BOT_TOKEN); same as before
   (only one gateway ran on v0.21). Decision needed before relying on profile bots.
+
+## Bug 5: approval answers stall behind a slow RPC (h-do1, v0.23.5, 2026-11-29)
+
+Symptom: in the DOCSEND tab an exec-approval dialog accepted ↑/↓ but Enter did nothing; the TUI printed
+"Hermes did not answer within 120s" three times; after 300 s the approval timed out and counted as a deny.
+A message queued in the same tab stayed `unconfirmed · Alt+K retry` (`~/.hermes/tui-pending-inputs/3a03453f….json`).
+
+Timeline (`~/.hermes/logs/gateway.log`, `agent.log`):
+- 19:30:31 `Exec approval text prompt send (success=True …)`; 19:30:32 `Approval prompt handed to gateway notifier`.
+- 19:30–19:35 `hermes_state: read pool at capacity (8) … waits behind every in-flight write` every minute;
+  19:36:33 `in-process writer mutex unavailable within write patience`.
+- 19:35:32 `Approval wait ended (state=timeout, resolved=False, choice=None)`.
+
+Cause (code):
+- `tui_gateway/ws.py:96-99`: RPCs on one WS connection dispatch **one at a time in arrival order**.
+- `ws.py:119`: only `clarify.lock` / response frames bypass that lane (`_WS_ANSWER_METHODS`). `approval.respond`
+  is not exempt, so it waits behind whatever handler is running on that connection.
+- `server.py:174` states the intent ("slow handlers … would leave approval.respond and session.interrupt unread"),
+  but that protection exists only on the stdio path (`_LONG_HANDLERS` thread pool), not the WS serial lane.
+- The blocking handler was most likely state.db-bound (one shared gateway serves ~35 TUIs on h-do1); not proven
+  which method.
+- `ui-tui/src/app/useApprovalAnswers.ts`: the shared-control answer is `rpc('approval.respond').then(r => r && settle())`;
+  a timed-out RPC leaves the dialog up with no per-prompt error, so the user keeps pressing Enter.
+
+Workaround: none from the keyboard (number quick-picks use the same RPC). Quit and resume the tab to reconnect.
+Upstream draft: `docs/upstream-drafts/hermes-approval-respond-serial-lane.md` (not posted).

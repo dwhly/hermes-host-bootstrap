@@ -1,0 +1,54 @@
+#!/bin/bash
+# fleet-watch — wait for a job started OUTSIDE Hermes to finish, print one DONE line, exit 0.
+# Run it as a Hermes background command with notify, so Hermes's built-in wake-up tells the chat:
+#   terminal(command="fleet-watch unit d1-suite", background=true, notify=true)
+# Targets:
+#   unit <systemd-unit>        finished when the unit is no longer active/activating
+#   pane <herdr-pane> [--close] finished when the pane runs only a shell (or only `tail -f`);
+#                              --close then closes the strip (never closes a Hermes agent pane)
+#   done <file>                finished when the file exists
+#   pid <pid>                  finished when the process is gone
+# Options: --every <sec> (poll, default 20)  --max <sec> (give up, default 86400; prints TIMEOUT, exit 2)
+set -u
+usage() { sed -n 2,13p "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+[ $# -ge 2 ] || usage
+kind=$1 target=$2; shift 2
+close=0 every=20 max=86400
+while [ $# -gt 0 ]; do case "$1" in
+  --close) close=1;; --every) every=$2; shift;; --max) max=$2; shift;; *) usage;; esac; shift; done
+H="herdr --session ${HERDR_SESSION:-ws}"
+start=$(date +%s)
+
+pane_fg() { $H pane process-info --pane "$target" 2>/dev/null | jq -r '.result.process_info.foreground_processes[]?.cmdline' 2>/dev/null; }
+finished() {
+  case "$kind" in
+    unit) s=$(systemctl is-active "$target" 2>/dev/null); u=$(systemctl --user is-active "$target" 2>/dev/null)
+          case "$u" in active|activating|reloading) s=$u;; esac
+          [ "$s" != active ] && [ "$s" != activating ] && [ "$s" != reloading ];;
+    done) [ -e "$target" ];;
+    pid)  ! kill -0 "$target" 2>/dev/null;;
+    pane) $H pane get "$target" >/dev/null 2>&1 || return 0          # pane gone = finished
+          fg=$(pane_fg); [ -n "$fg" ] || return 1
+          ! echo "$fg" | grep -vqE '^(-?(/usr)?/bin/)?(ba|z|da|fi)?sh( |$)|^-?(ba|z)sh$|^tail -f ';;
+    *) usage;;
+  esac
+}
+until finished; do
+  [ $(( $(date +%s) - start )) -ge "$max" ] && { echo "TIMEOUT $kind $target after ${max}s"; exit 2; }
+  sleep "$every"
+done
+el=$(( $(date +%s) - start ))
+case "$kind" in
+  unit) r=$(systemctl show "$target" -p Result --value 2>/dev/null); c=$(systemctl show "$target" -p ExecMainStatus --value 2>/dev/null)
+        [ "$(systemctl show "$target" -p LoadState --value 2>/dev/null)" = not-found ] && { r=not-found; c=-; }
+        echo "DONE unit $target result=${r:-?} exit=${c:-?} after ${el}s"
+        journalctl -u "$target" --no-pager -n 4 -o cat 2>/dev/null | cut -c1-200 | sed 's/^/  /';;
+  pane) echo "DONE pane $target idle after ${el}s"
+        $H pane read "$target" --lines 30 2>/dev/null | grep -vE '^\s*$' | tail -4 | cut -c1-200 | sed 's/^/  /'
+        if [ $close = 1 ]; then
+          a=$($H pane get "$target" 2>/dev/null | jq -r '.result.pane.agent // empty')
+          if [ -z "$a" ]; then $H pane close "$target" >/dev/null 2>&1 && echo "  closed strip $target"
+          else echo "  not closed: $target is a $a agent pane"; fi
+        fi;;
+  *) echo "DONE $kind $target after ${el}s";;
+esac
