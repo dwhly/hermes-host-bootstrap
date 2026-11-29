@@ -7,9 +7,17 @@ fail=0; chk() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; 
 pids=""; cleanup() { for p in $pids; do pkill -P $p 2>/dev/null; kill $p 2>/dev/null; done; rm -rf "$T"; }; trap cleanup EXIT
 # strip <id> <bash -c script>: start a real "shell" for pane <id>
 strip() { mkfifo "$T/fifo.$1"; F="$T/fifo.$1" bash -c "$2" >/dev/null 2>&1 & echo $! > "$T/pane.$1.pid"; pids="$pids $!"; sleep 0.5; }
+# shell(): an interactive bash at its prompt ON A REAL TERMINAL (script(1) makes the pty), like a herdr strip
+shell() {
+  mkfifo "$T/fifo.$1"
+  if [ "$(uname)" = Darwin ]; then ( exec 3<>"$T/fifo.$1"; exec script -q /dev/null bash -i <&3 ) >/dev/null 2>&1 &
+  else ( exec 3<>"$T/fifo.$1"; exec script -qfc "bash -i" /dev/null <&3 ) >/dev/null 2>&1 & fi
+  local sp=$! b=""; pids="$pids $sp"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; b=$(pgrep -P $sp -x bash | head -1); [ -n "$b" ] && break; done
+  echo "$b" > "$T/pane.$1.pid"; sleep 0.5
+}
 # a shell waiting at its prompt: an interactive `bash` (bare argv) blocked reading its terminal, no child process
-IDLE='exec 3<>"$F"; exec bash -i <&3'
-type_in() { echo "$2" > "$T/fifo.$1"; sleep 0.5; }   # type a command at strip <id>'s prompt
+type_in() { echo "$2" > "$T/fifo.$1"; sleep 0.8; }   # type a command at strip <id>'s prompt
 
 cat > "$B/herdr" <<EOF
 #!/bin/bash
@@ -64,19 +72,19 @@ M="$T/min"; mkdir -p "$M"; for c in bash date sed grep cat sleep; do ln -s "$(co
 out=$(PATH="$M" "$M/bash" "$FW" unit j1 --max 2); rc=$?; chk "unit: no systemd is ERROR 65" '[ $rc = 65 ] && echo "$out" | grep -q "needs systemctl"'
 
 # ── pane ──
-strip a "$IDLE"; type_in a 'sleep 3'                 # running job, then back at the prompt
+shell a; type_in a 'sleep 3'                 # running job, then back at the prompt
 out=$("$FW" pane a --close --every 1 --max 15); rc=$?
 chk "pane: busy then idle -> DONE and closed" '[ $rc = 0 ] && echo "$out" | grep -q "^DONE pane a idle" && grep -qx a "$T/closed"'
-echo x > "$T/log"; strip b "$IDLE"; type_in b "tail -f $T/log"
+echo x > "$T/log"; shell b; type_in b "tail -f $T/log"
 out=$("$FW" pane b --every 1 --max 5); chk "pane: lone tail -f viewer counts as idle" 'echo "$out" | grep -q "^DONE pane b"'
 strip c 'sleep 600; :'                                # a running job (shell has a child)
 rm -f "$T/closed"; out=$("$FW" pane c --close --every 1 --max 2); rc=$?
 chk "pane: running job times out and is never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
 strip d 'sleep 600 & sleep 600; :'                    # two children (background job + foreground)
 out=$("$FW" pane d --every 1 --max 2); rc=$?; chk "pane: background job counts as busy" '[ $rc = 2 ]'
-strip e "$IDLE"; echo '"hermes"' > "$T/pane.e.agent"
+shell e; echo '"hermes"' > "$T/pane.e.agent"
 out=$("$FW" pane e --close --every 1 --max 5); chk "pane: agent pane never closed" 'echo "$out" | grep -q "not closed: herdr reports agent=hermes" && [ -f "$T/pane.e.pid" ]'
-strip f "$IDLE"; touch "$T/pane.f.broken"
+shell f; touch "$T/pane.f.broken"
 out=$("$FW" pane f --close --every 1 --max 5); chk "pane: unknown agent field never closed" 'echo "$out" | grep -q "not closed" && [ -f "$T/pane.f.pid" ]'
 strip g 'sleep 600; :'; ( sleep 1; touch "$T/herdr.fail" ) &
 out=$("$FW" pane g --every 1 --max 30); rc=$?; rm -f "$T/herdr.fail"
@@ -87,15 +95,22 @@ out=$("$FW" pane h --every 1 --max 10); chk "pane: closed by someone else -> DON
 strip i 'exec sleep 600'                              # `exec job` replaces the shell: still running
 rm -f "$T/closed"; out=$("$FW" pane i --close --every 1 --max 2); rc=$?
 chk "pane: exec-replaced shell is busy, never closed" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
-strip j "$IDLE"; printf '#!/bin/bash\nexit 3\n' > "$B/pgrep"; chmod +x "$B/pgrep"; rm -f "$T/closed"
+shell j; printf '#!/bin/bash\nexit 3\n' > "$B/pgrep"; chmod +x "$B/pgrep"; rm -f "$T/closed"
 out=$("$FW" pane j --close --every 1 --max 30); rc=$?; rm -f "$B/pgrep"
 chk "pane: pgrep failure is ERROR 3, never closed" '[ $rc = 3 ] && [ ! -f "$T/closed" ]'
-strip k "$IDLE"; touch "$T/close.fail"; out=$("$FW" pane k --close --every 1 --max 5); rc=$?; rm -f "$T/close.fail"
+shell k; touch "$T/close.fail"; out=$("$FW" pane k --close --every 1 --max 5); rc=$?; rm -f "$T/close.fail"
 chk "pane: failed close is ERROR 4 with one final line" '[ $rc = 4 ] && [ $(finals "$out") = 1 ] && ! echo "$out" | grep -q ^DONE'
-strip l "$IDLE"; printf '#!/bin/bash\n[ "$4" = list ] && { echo "{\\"result\\":{\\"panes\\":[]}} BROKEN"; exit 0; }\nexit 1\n' > "$T/badherdr"
+shell l; printf '#!/bin/bash\n[ "$4" = list ] && { echo "{\\"result\\":{\\"panes\\":[]}} BROKEN"; exit 0; }\nexit 1\n' > "$T/badherdr"
 # malformed pane list while pane get fails: must be an error, not "closed by someone else"
 mv "$B/herdr" "$B/herdr.real"; cp "$T/badherdr" "$B/herdr"; chmod +x "$B/herdr"; out=$("$FW" pane l --every 1 --max 30 2>&1); rc=$?
 mv "$B/herdr.real" "$B/herdr"; chk "pane: malformed pane list is an error, never DONE" '! echo "$out" | grep -q ^DONE'
+cp "$T/badherdr" "$B/herdr.bad"; mv "$B/herdr" "$B/herdr.real"; cp "$B/herdr.bad" "$B/herdr"; chmod +x "$B/herdr"
+out=$("$FW" pane l --max 2 2>&1); rc=$?; mv "$B/herdr.real" "$B/herdr"
+chk "pane: herdr unreadable at start is ERROR 3, not 66" '[ $rc = 3 ]'
+strip n 'exec 3<>"$F"; exec bash <&3'; echo 'while :; do :; done' > "$T/fifo.n"; sleep 0.5   # bash reading a file/pipe
+rm -f "$T/closed"; out=$("$FW" pane n --close --every 1 --max 2); rc=$?
+chk "pane: shell reading a file (not a terminal) is busy" '[ $rc = 2 ] && [ ! -f "$T/closed" ]'
+out=$("$FW" pid 0 --max 1); rc=$?; chk "pid: 0 rejected" '[ $rc = 64 ]'
 out=$("$FW" done "$T/never" --max 08); rc=$?; chk "usage: leading-zero number rejected" '[ $rc = 64 ]'
 out=$("$FW" done "$T/never" --max 9223372036854775808); rc=$?; chk "usage: overflowing number rejected" '[ $rc = 64 ]'
 strip m 'exec bash -c "while :; do :; done"'           # exec into a busy non-interactive shell

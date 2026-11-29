@@ -32,7 +32,7 @@ done
 need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR fleet-watch $kind needs $1, which is not installed here"; exit 65; }; }
 TOBIN=$(command -v timeout || command -v gtimeout || true)
 to() {  # run a probe, killed after 30 s (stock macOS has no timeout(1), so fall back to a watchdog)
-  if [ -n "$TOBIN" ]; then "$TOBIN" 30 "$@"; return; fi
+  if [ -n "$TOBIN" ]; then "$TOBIN" -k 5 30 "$@"; return; fi
   "$@" & local p=$! w rc
   ( sleep 30; kill -TERM $p 2>/dev/null; sleep 5; kill -KILL $p 2>/dev/null ) >/dev/null 2>&1 & w=$!
   wait $p; rc=$?; kill $w 2>/dev/null; wait $w 2>/dev/null; return $rc
@@ -102,6 +102,8 @@ pane_state() {  # idle | busy | error. Judged from the shell's own children, so 
   # ...and an interactive one at its prompt: bare argv (`zsh`, `-zsh`, `bash -l`), never `bash -c …` or a script
   args=$(to ps -o args= -p "$sp" 2>/dev/null) || { echo error; return; }
   [[ "$args" =~ ^-?[^\ ]*/?(sh|bash|zsh|dash|fish|ksh)(\ (-l|-i|--login|-il|-li))*$ ]] || { echo busy; return; }
+  # ...whose input is the terminal: `exec bash < job.sh` has a bare argv too, but reads a file
+  case "$(stdin_of "$sp")" in /dev/pts/*|/dev/tty*) ;; "") echo error; return;; *) echo busy; return;; esac
   kids=$(to pgrep -P "$sp" 2>/dev/null); rc=$?
   [ $rc = 1 ] && { echo idle; return; }      # 1 = no children; anything but 0 or 1 is an error
   [ $rc = 0 ] && [ -n "$kids" ] || { echo error; return; }
@@ -112,6 +114,10 @@ pane_state() {  # idle | busy | error. Judged from the shell's own children, so 
   to pgrep -P "$kids" >/dev/null 2>&1; rc=$?
   case $rc in 1) echo idle;; 0) echo busy;; *) echo error;; esac
 }
+stdin_of() {  # what fd 0 of pid $1 points at (Linux /proc, macOS lsof); empty if unknown
+  if [ -e "/proc/$1/fd/0" ] || [ -d /proc/self/fd ]; then readlink "/proc/$1/fd/0" 2>/dev/null
+  else to lsof -a -p "$1" -d 0 -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; fi
+}
 pane_agent() {  # "none" only when herdr positively reports agent=null
   $H pane get "$target" 2>/dev/null \
     | jq -er '.result.pane | if has("agent") and .agent == null then "none" else (.agent // "unknown" | tostring) end' 2>/dev/null \
@@ -119,7 +125,8 @@ pane_agent() {  # "none" only when herdr positively reports agent=null
 }
 pane_init() {
   need herdr; need jq; need pgrep; pane_exists
-  [ $? = 0 ] || { echo "ERROR no herdr pane $target in session ${HERDR_SESSION:-ws}"; exit 66; }
+  case $? in 0) ;; 1) echo "ERROR no herdr pane $target in session ${HERDR_SESSION:-ws}"; exit 66;;
+    *) echo "ERROR pane $target: herdr is not answering"; exit 3;; esac
 }
 pane_probe() {
   pane_exists; case $? in 1) echo finished; return;; 2) echo error; return;; esac
@@ -147,7 +154,7 @@ case "$kind" in
   unit) unit_init;;
   pane) pane_init;;
   done) ;;
-  pid)  [[ "$target" =~ ^[0-9]{1,9}$ ]] || usage
+  pid)  [[ "$target" =~ ^[1-9][0-9]{0,8}$ ]] || usage
         case "$(pid_probe)" in running) ;; finished) echo "ERROR pid $target is not a running process"; exit 66;;
           *) echo "ERROR pid $target: cannot check the process"; exit 3;; esac;;
   *) usage;;
