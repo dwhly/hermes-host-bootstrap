@@ -40,7 +40,11 @@ done
 el=$(( $(date +%s) - start ))
 case "$kind" in
   unit) r=$(systemctl show "$target" -p Result --value 2>/dev/null); c=$(systemctl show "$target" -p ExecMainStatus --value 2>/dev/null)
-        [ "$(systemctl show "$target" -p LoadState --value 2>/dev/null)" = not-found ] && { r=not-found; c=-; }
+        if [ "$(systemctl show "$target" -p LoadState --value 2>/dev/null)" = not-found ]; then
+          # transient units (systemd-run) are removed as soon as they succeed; the journal still says how it ended
+          if journalctl -u "$target" --no-pager -n 3 -o cat 2>/dev/null | grep -q "Deactivated successfully"; then r=success; c=0
+          else r=not-found; c=-; fi
+        fi
         echo "DONE unit $target result=${r:-?} exit=${c:-?} after ${el}s"
         journalctl -u "$target" --no-pager -n 4 -o cat 2>/dev/null | cut -c1-200 | sed 's/^/  /';;
   pane) echo "DONE pane $target idle after ${el}s"
