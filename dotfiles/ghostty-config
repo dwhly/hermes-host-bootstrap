@@ -61,6 +61,14 @@ quit-after-last-window-closed = true
 # See https://ghostty.org/docs/help/terminfo
 term = xterm-256color
 
+# ── Option key = Alt ────────────────────────────────────────────────
+# Make macOS Option (⌥, either side) send Alt/Meta to terminal programs, so
+# Alt+<key> shortcuts work (e.g. the agent TUI's Alt+K "retry unconfirmed
+# input"). Without it Option+K types "˚" and the app never sees Alt+K.
+# Trade-off: Option no longer types special characters (é, ©, ˚) in Ghostty.
+# Use `left` instead of `true` to keep right Option for special characters.
+macos-option-as-alt = true
+
 # ── macOS keybindings ───────────────────────────────────────────────
 # Ghostty applies these globally. On Linux you'd swap super → ctrl+shift.
 keybind = super+t=new_tab
