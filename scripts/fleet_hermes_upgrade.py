@@ -563,7 +563,9 @@ class Upgrade:
         if canary is not None:
             try: self.stop(canary["pane_id"])
             except Exception: stop_error = True
-        call(["rsync", "-a", "--delete", str(self.backup_dir / "install") + "/", str(self.install) + "/"],
+        # A fast failure can leave different bytes with identical sizes/mtimes,
+        # including the fixed-width detached .git/HEAD. Do not use quick-check.
+        call(["rsync", "-a", "--checksum", "--delete", str(self.backup_dir / "install") + "/", str(self.install) + "/"],
              self.env, timeout=3600)
         for record in self.saved:
             path = Path(record["path"])
@@ -572,6 +574,8 @@ class Upgrade:
             if record["exists"]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self.copy_saved(record["saved"], path)
+        if git(self.install, self.env, "rev-parse", "HEAD").stdout.strip() != self.before:
+            raise Refuse("restored install does not match the original commit")
         self.services()
         if stop_error: raise Refuse("could not stop failed canary for recovery")
         if canary is not None: self.move(canary, refresh=False)

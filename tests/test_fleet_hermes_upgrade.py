@@ -224,11 +224,17 @@ elif cmd == 'uname': print(controls.get('TEST_OS', 'Linux'))
 elif cmd == 'rsync':
     assert all(str(root) in p for p in a[-2:])
     if controls.get('TEST_BACKUP_FAIL'): sys.exit(1)
+    if '--delete' in a and controls.get('TEST_ROLLBACK_RSYNC'):
+        sys.exit(1 if controls['TEST_ROLLBACK_RSYNC'] == 'fail' else 0)
+    # macOS rsync may exec a local receiver via PATH. Its --server invocation
+    # must reach the real rsync, not this client-only, fixture-confined shim.
+    rsync = controls['REAL_RSYNC']
+    rsync_env = dict(os.environ, PATH=str(pathlib.Path(rsync).parent) + os.pathsep + os.defpath)
     if controls.get('TEST_BACKUP_RACE') and a[-1].endswith('/install/'):
-        result = subprocess.run([controls['REAL_RSYNC']] + a)
+        result = subprocess.run([rsync] + a, env=rsync_env)
         (pathlib.Path(a[-2]) / 'tracked').write_text('concurrent local build')
         sys.exit(result.returncode)
-    os.execv(controls['REAL_RSYNC'], [controls['REAL_RSYNC']] + a)
+    os.execve(rsync, [rsync] + a, rsync_env)
 elif cmd == 'curl':
     assert a[-1] == ('https://raw.githubusercontent.com/NousResearch/hermes-agent/'
                     + (root / 'upstream-sha').read_text() + '/scripts/install.sh')
@@ -342,6 +348,19 @@ assert '--channel' in a and a[a.index('--channel')+1] == 'stable'
 assert '--commit' in a
 assert (root in install.parents)
 subprocess.check_call([controls['REAL_GIT'], '-C', str(install), 'checkout', '--detach', a[a.index('--commit')+1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if controls.get('TEST_ROLLBACK_COLLISION'):
+    snapshot = next((home / 'hermes-backups').glob('fleet-hermes-*')) / 'install'
+    (install / '.hermes/payload').write_text('new payload')
+    (install / '.hermes/installer-added').write_text('remove on rollback')
+    collisions = []
+    for name in ('.git/HEAD', 'tracked', '.hermes/payload'):
+        saved, changed = snapshot / name, install / name
+        assert saved.read_bytes() != changed.read_bytes()
+        assert saved.stat().st_size == changed.stat().st_size
+        os.utime(changed, ns=(saved.stat().st_atime_ns, saved.stat().st_mtime_ns))
+        assert saved.stat().st_mtime_ns == changed.stat().st_mtime_ns
+        collisions.append(name)
+    (root / 'collisions.json').write_text(json.dumps(collisions))
 (home / '.zshrc').write_text('installer rc\n')
 (home / '.zprofile').write_text('installer new rc\n')
 print('FAKE_SECRET_MUST_NOT_LEAK')
@@ -970,3 +989,72 @@ def test_r2_launchd_command_clears_manager_environment(host):
     assert host.run().returncode == 0
     job = plistlib.loads((host.tmp / 'job.plist').read_bytes())
     assert job['ProgramArguments'][:2] == ['/usr/bin/env', '-i']
+
+
+@pytest.mark.parametrize('osname', ['Linux', 'Darwin'])
+def test_ci2_rollback_restores_equal_size_and_mtime_contents(host, osname):
+    payload = host.install / '.hermes/payload'
+    payload.write_text('old payload')
+    host.env.update(TEST_OS=osname, TEST_PLUGIN_DRIFT='1', TEST_ROLLBACK_COLLISION='1')
+    result = host.run()
+    assert result.returncode != 0
+    assert json.loads((host.tmp / 'collisions.json').read_text()) == [
+        '.git/HEAD', 'tracked', '.hermes/payload']
+    assert host.report()['state'] == 'failed'
+    assert host.report()['detail'] == 'herdr plugin changed; compat review required; rolled back'
+    assert host.git('rev-parse', 'HEAD') == host.old
+    assert (host.install / 'tracked').read_text() == 'old'
+    assert payload.read_text() == 'old payload'
+    assert not (host.install / '.hermes/installer-added').exists()
+    assert host.launcher.is_symlink()
+    assert host.plugin.read_text() == '# original plugin\n'
+    assert (host.hh / 'config.yaml').read_text() == 'original config\n'
+    assert (host.home / '.zshrc').read_text() == 'original rc\n'
+    assert not (host.home / '.zprofile').exists()
+    assert not host.runs() and not host.calls('killpg')
+
+
+@pytest.mark.parametrize('failure', ['fail', 'noop'])
+def test_ci2_failed_install_restore_never_claims_rollback_or_restarts(host, failure):
+    host.env.update(TEST_PLUGIN_DRIFT='1', TEST_ROLLBACK_RSYNC=failure)
+    result = host.run()
+    assert result.returncode != 0
+    assert host.report()['state'] == 'failed'
+    assert 'rollback incomplete' in host.report()['detail']
+    assert 'rolled back' not in host.report()['detail']
+    assert 'rollback complete' not in host.logs()
+    assert host.git('rev-parse', 'HEAD') == host.new
+    assert not host.calls('systemctl')
+    assert not host.runs() and not host.calls('killpg')
+
+
+@pytest.mark.parametrize('osname', ['Linux', 'Darwin'])
+def test_ci2_rsync_local_peer_bypasses_fixture_shim(host, osname):
+    # Model a local rsync that starts its receiver by looking up "rsync" in PATH.
+    # The receiver's final arguments are ".", destination, unlike a client copy.
+    # Keep the real rsync transfer so archive/exclude/delete behavior is exercised.
+    peer = host.tmp / 'native-bin/rsync'
+    executable(peer, '#!%s\n' % sys.executable + '''import json, os, pathlib, sys
+root = pathlib.Path(%r)
+real_rsync = %r
+args = sys.argv[1:]
+request = root / 'rsync-request.json'
+if '--server' not in args:
+    assert all(pathlib.Path(p).resolve().is_relative_to(root) for p in args[-2:])
+    request.write_text(json.dumps(args))
+    os.execvp('rsync', ['rsync', '--server', '.', args[-1]])
+original = json.loads(request.read_text())
+assert args == ['--server', '.', original[-1]]
+with (root / 'rsync-peers').open('a') as stream:
+    stream.write('receiver\\n')
+env = dict(os.environ, PATH=str(pathlib.Path(real_rsync).parent) + os.pathsep + os.defpath)
+os.execve(real_rsync, [real_rsync] + original, env)
+''' % (str(host.tmp), REAL_RSYNC))
+    host.env.update(TEST_OS=osname, REAL_RSYNC=str(peer), TEST_PLUGIN_DRIFT='1')
+    result = host.run()
+    assert result.returncode != 0
+    assert host.report()['detail'] == 'herdr plugin changed; compat review required; rolled back', host.logs()
+    assert (host.tmp / 'rsync-peers').read_text().splitlines() == ['receiver'] * 3
+    assert len(host.calls('rsync')) == 3  # Two snapshots, one restore; no shim recursion.
+    assert host.git('rev-parse', 'HEAD') == host.old
+    assert not host.runs() and not host.calls('killpg')
