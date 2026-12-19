@@ -953,29 +953,134 @@ def test_r2_launchd_worker_unloads_on_exit(host, failure):
     assert host.report()['state'] == ('failed' if failure else 'complete')
 
 
+RUNTIME_ENV_SENTINELS = {
+    'LC_CTYPE': 'mac3-injected-locale-must-not-leak',
+    '__CF_USER_TEXT_ENCODING': '0xDEADBEEF:0:0',
+}
+
+
+def clean_interpreter_environment():
+    # Match the worker's interpreter, startup flags and SITE imports. No parent,
+    # fixture or submitted variables can become evidence for a runtime addition.
+    return json.loads(subprocess.check_output([
+        sys.executable, '-B', '-c',
+        'import json, os, pathlib, signal, sys, time; print(json.dumps(dict(os.environ)))',
+    ], env={}, text=True, timeout=10))
+
+
+def assert_detached_environment(env, submitted, expected, baseline):
+    # Submission must match the independent whitelist, even for runtime keys.
+    assert submitted == expected
+    runtime_keys = {'LC_CTYPE'}
+    if sys.platform == 'darwin':  # Native runtime, never the fixture's TEST_OS.
+        runtime_keys.add('__CF_USER_TEXT_ENCODING')
+    assert baseline.keys() <= runtime_keys
+    assert not set(RUNTIME_ENV_SENTINELS.values()) & (set(env.values()) | set(baseline.values()))
+    # Require evidence and exact values for additions; preserve every job value.
+    assert env == dict(expected, **baseline)
+
+
 @pytest.mark.parametrize('osname', ['Linux', 'Darwin'])
 def test_r2_detached_fake_environment_is_whitelisted(host, osname):
     host.env.update(TEST_OS=osname, FAKE_SECRET_MUST_NOT_LEAK='private',
                     LANG='C', TERM='xterm', SSH_AUTH_SOCK='/not/a/socket', PROVIDER_KEY='private')
+    host.env.update(RUNTIME_ENV_SENTINELS)
+    baseline = clean_interpreter_environment()
     assert host.run().returncode == 0
     env = json.loads((host.tmp / 'worker-env.json').read_text())
     assert not {'FAKE_SECRET_MUST_NOT_LEAK', 'LANG', 'TERM', 'SSH_AUTH_SOCK', 'PROVIDER_KEY',
                 'TEST_ROOT', 'PYTHONPATH', 'REAL_GIT', 'TEST_OS'} & env.keys()
+    expected = {key: host.env[key] for key in (
+        'HOME', 'PATH', 'HERDR_PANE_ID', 'HERDR_SESSION', 'FLEET_HERMES_IDLE_TIMEOUT',
+        'FLEET_HERMES_READY_TIMEOUT', 'FLEET_HERMES_POLL_INTERVAL')}
+    expected['HERMES_HOME'] = str(host.hh)
     if osname == 'Darwin':
-        expected = plistlib.loads((host.tmp / 'job.plist').read_bytes())['EnvironmentVariables']
+        job = plistlib.loads((host.tmp / 'job.plist').read_bytes())
+        assert_detached_environment(env, job['EnvironmentVariables'], expected, baseline)
+        command = job['ProgramArguments']
     else:
-        command = host.calls('systemd-run')[0]
-        assignments = command[command.index('-i') + 1:]
-        expected = {}
-        for item in assignments:
-            if '=' not in item: break
-            key, value = item.split('=', 1)
-            expected[key] = value
-    # CPython may coerce the C locale at startup; no fixture/manager variables pass through.
-    assert env.keys() <= expected.keys() | {'LC_CTYPE'}
-    assert all(env[key] == value for key, value in expected.items())
+        expected.update(XDG_RUNTIME_DIR='/run/user/%d' % os.getuid(),
+                        DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/%d/bus' % os.getuid())
+        call = host.calls('systemd-run')[0]
+        command = call[call.index('--') + 1:]
+    assert command[:2] == ['/usr/bin/env', '-i']
+    submitted = {}
+    index = 2
+    while '=' in command[index]:
+        key, value = command[index].split('=', 1)
+        assert key not in submitted
+        submitted[key] = value
+        index += 1
+    assert command[index:index + 2] == [sys.executable, '-B']
+    assert_detached_environment(env, submitted, expected, baseline)
     assert env['HOME'] == str(host.home)
     assert 'FAKE_SECRET_MUST_NOT_LEAK' not in host.logs()
+
+
+def test_mac3_clean_interpreter_baseline_excludes_parent_sentinels(monkeypatch):
+    for key, value in dict(RUNTIME_ENV_SENTINELS, PROVIDER_KEY='private', TEST_OS='Darwin').items():
+        monkeypatch.setenv(key, value)
+    baseline = clean_interpreter_environment()
+    assert_detached_environment(baseline, {}, {}, baseline)
+
+
+@pytest.mark.parametrize('native_platform, baseline', [
+    ('linux', {}),
+    ('linux', {'LC_CTYPE': 'C.UTF-8'}),
+    ('darwin', {}),
+    ('darwin', {'LC_CTYPE': 'UTF-8'}),
+    ('darwin', {'LC_CTYPE': 'UTF-8', '__CF_USER_TEXT_ENCODING': '0x1F5:0:0'}),
+])
+def test_mac3_runtime_additions_require_native_baseline(monkeypatch, native_platform, baseline):
+    monkeypatch.setattr(sys, 'platform', native_platform)
+    expected = {'HOME': '/fixture/home', 'PATH': '/fixture/bin'}
+    assert_detached_environment(dict(expected, **baseline), dict(expected), expected, baseline)
+
+
+@pytest.mark.parametrize('native_platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('target, key, value', [
+    ('env', 'PROVIDER_KEY', 'private'),
+    ('env', 'LC_CTYPE', RUNTIME_ENV_SENTINELS['LC_CTYPE']),
+    ('env', 'LC_CTYPE', 'unproven-locale-value'),
+    ('env', '__CF_USER_TEXT_ENCODING', RUNTIME_ENV_SENTINELS['__CF_USER_TEXT_ENCODING']),
+    ('env', '__CF_USER_TEXT_ENCODING', 'unproven-runtime-value'),
+    ('env', 'HOME', '/changed/home'),
+    ('env', 'HOME', None),
+    ('submitted', 'LC_CTYPE', 'UTF-8'),
+    ('submitted', '__CF_USER_TEXT_ENCODING', '0x1F5:0:0'),
+    ('submitted', 'PROVIDER_KEY', 'private'),
+    ('submitted', 'HOME', '/changed/home'),
+    ('submitted', 'HOME', None),
+    ('baseline', 'LC_CTYPE', RUNTIME_ENV_SENTINELS['LC_CTYPE']),
+    ('baseline', '__CF_USER_TEXT_ENCODING', RUNTIME_ENV_SENTINELS['__CF_USER_TEXT_ENCODING']),
+    ('baseline', 'PROVIDER_KEY', 'private'),
+])
+def test_mac3_environment_rejects_leaks_and_changed_values(monkeypatch, native_platform,
+                                                        target, key, value):
+    monkeypatch.setattr(sys, 'platform', native_platform)
+    expected = {'HOME': '/fixture/home', 'PATH': '/fixture/bin'}
+    baseline = {'LC_CTYPE': 'UTF-8'}
+    if native_platform == 'darwin': baseline['__CF_USER_TEXT_ENCODING'] = '0x1F5:0:0'
+    env, submitted = dict(expected, **baseline), dict(expected)
+    changed = {'env': env, 'submitted': submitted, 'baseline': baseline}[target]
+    if value is None:
+        del changed[key]
+    else:
+        changed[key] = value
+    if target == 'baseline': env[key] = value  # Even matching poisoned evidence must fail.
+    with pytest.raises(AssertionError):
+        assert_detached_environment(env, submitted, expected, baseline)
+
+
+@pytest.mark.parametrize('native_platform', ['linux', 'darwin'])
+def test_mac3_cf_encoding_requires_native_darwin_and_observed_value(monkeypatch, native_platform):
+    monkeypatch.setattr(sys, 'platform', native_platform)
+    monkeypatch.setenv('TEST_OS', 'Darwin')
+    env = {'__CF_USER_TEXT_ENCODING': '0x1F5:0:0'}
+    # Darwin without clean evidence, or Linux even with matching evidence.
+    baseline = {} if native_platform == 'darwin' else dict(env)
+    with pytest.raises(AssertionError):
+        assert_detached_environment(env, {}, {}, baseline)
 
 
 def test_r2_documented_lock_scope_and_backup_retention():
