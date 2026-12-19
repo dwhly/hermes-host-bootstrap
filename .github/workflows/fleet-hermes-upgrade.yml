@@ -1,0 +1,33 @@
+name: Hermes host upgrade
+on:
+  push:
+    paths:
+      - 'scripts/fleet-hermes-upgrade'
+      - 'scripts/fleet_hermes_upgrade.py'
+      - 'tests/test_fleet_hermes_upgrade.py'
+      - '.github/workflows/fleet-hermes-upgrade.yml'
+  pull_request:
+    paths:
+      - 'scripts/fleet-hermes-upgrade'
+      - 'scripts/fleet_hermes_upgrade.py'
+      - 'tests/test_fleet_hermes_upgrade.py'
+      - '.github/workflows/fleet-hermes-upgrade.yml'
+jobs:
+  offline-hosts:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - run: python -m pip install 'pytest<9'
+      - name: Parse entry point (macOS uses Bash 3.2)
+        run: /bin/bash -n scripts/fleet-hermes-upgrade
+      - name: ShellCheck
+        if: runner.os == 'Linux'
+        run: shellcheck scripts/fleet-hermes-upgrade
+      - name: Offline fake host upgrades
+        run: python -m pytest -q tests/test_fleet_hermes_upgrade.py

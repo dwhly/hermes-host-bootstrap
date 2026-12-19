@@ -485,6 +485,9 @@ Modes:
   `99-register-host` module)
 - `hermes-fleet --json` — machine-readable output for scripting
 
+For a local host's stable Hermes upgrade with backups, rollback, and ledger-based
+tab resumes, see [fleet-hermes-upgrade](docs/fleet-hermes-upgrade.md).
+
 To keep snapshots current between bootstrap runs (e.g. so disk and
 uptime are fresh on the dashboard), wire a cron job on each host:
 

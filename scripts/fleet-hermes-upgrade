@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Bash 3.2 entry point; all host orchestration uses the Python 3.9 stdlib.
+set -euo pipefail
+exec python3 -B -c '
+import runpy, sys
+from pathlib import Path
+helper = Path(sys.argv[1]).resolve().with_name("fleet_hermes_upgrade.py")
+sys.argv = sys.argv[1:]
+runpy.run_path(str(helper), run_name="__main__")
+' "${BASH_SOURCE[0]}" "$@"
